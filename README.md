@@ -25,7 +25,7 @@ Data is mostly Chinese. English questions work: the agent converts your goal int
 ## Quick start
 
 1. Install DSH desktop.
-2. Download `experience-data.zip` from the [Releases](../../releases) page and unzip it (e.g. `D:\experience-data`).
+2. Download the data parts (`experience-data.zip.part00` … `part07`) from [Releases](../../releases), merge them into `experience-data.zip` (see [INSTALL.md](INSTALL.md)), then unzip (e.g. `D:\experience-data`).
 3. Install the plugin package: `dsh plugin --profile desktop add dsh-experience-library-2.0.0.tgz`
 4. Put the skill `experience-library/` into `~/.dsh/skills/` (see INSTALL.md).
 5. Restart DSH. The plugin auto-detects the data folder; set `libraryPath` only if detection fails.

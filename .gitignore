@@ -12,3 +12,4 @@ sync-queue.jsonl
 .device-id
 .sync-state.json
 cloud-cache.json
+parts/

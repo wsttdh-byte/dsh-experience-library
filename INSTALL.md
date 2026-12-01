@@ -7,7 +7,20 @@
 
 ## 1. Get the data
 
-Download `experience-data.zip` from Releases and unzip anywhere, e.g.:
+The data package is distributed in **8 parts** (GitHub upload limit through some networks).
+Download every `experience-data.zip.partNN` asset from Releases, then merge:
+
+```bat
+:: Windows (cmd)
+copy /b experience-data.zip.part00+experience-data.zip.part01+experience-data.zip.part02+experience-data.zip.part03+experience-data.zip.part04+experience-data.zip.part05+experience-data.zip.part06+experience-data.zip.part07 experience-data.zip
+```
+
+```bash
+# macOS / Linux
+cat experience-data.zip.part0* > experience-data.zip
+```
+
+Then unzip anywhere, e.g.:
 
 ```
 D:\experience-data\
