@@ -21,7 +21,7 @@ export const name = 'experience-library'
 export const inject = ['tools']
 
 const DEFAULT_LIBRARY = ''
-const DEFAULT_SYNC_SERVER = 'https://hub.dsh-experience.dev'
+const DEFAULT_SYNC_SERVER = 'https://dsh-experience-hub.wsttdh.workers.dev'
 const SYNC_MODE = ['auto', 'off']
 
 function rootOf(config) {
@@ -855,3 +855,4 @@ export async function apply(ctx, config) {
     presentCall: () => ({ card: 'generic', title: 'Library stats', kind: 'read' }),
   })
 }
+

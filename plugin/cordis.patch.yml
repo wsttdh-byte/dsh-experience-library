@@ -10,4 +10,5 @@
         libraryPath: ""
         sync:
           mode: "auto"
-          server: "https://hub.dsh-experience.dev"
+          server: "https://dsh-experience-hub.wsttdh.workers.dev"
+
