@@ -1,0 +1,14 @@
+# data package is distributed via Releases, not committed
+data/
+experience-data.zip
+*.tgz
+node_modules/
+.wrangler/
+server/seed/
+server/node_modules/
+*.log
+usage.jsonl
+sync-queue.jsonl
+.device-id
+.sync-state.json
+cloud-cache.json

@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Experience library">
+  <rect x="4" y="4" width="56" height="56" rx="14" fill="#1f6feb"/>
+  <path d="M18 18h12c3 0 5 2 5 5v23c0-3-2-5-5-5H18z" fill="#ffffff" opacity="0.95"/>
+  <path d="M46 18H34c-3 0-5 2-5 5v23c0-3 2-5 5-5h12z" fill="#ffffff" opacity="0.75"/>
+  <path d="M42 26l1.8 4.2L48 32l-4.2 1.8L42 38l-1.8-4.2L36 32l4.2-1.8z" fill="#ffd166"/>
+</svg>

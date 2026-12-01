@@ -1,0 +1,13 @@
+# Experience library bundle: registers the Host plugin that exposes
+# experience_search / experience_get / experience_record / experience_sync / experience_usage.
+#
+# libraryPath is optional: when omitted the plugin auto-detects the data folder
+# (./data next to the plugin, ~/dsh-experience-data, ~/经验库, ~/Documents/经验库).
+- insert:
+    - id: experience-library
+      name: 'dsh-experience-library'
+      config:
+        libraryPath: ""
+        sync:
+          mode: "auto"
+          server: "https://hub.dsh-experience.dev"
