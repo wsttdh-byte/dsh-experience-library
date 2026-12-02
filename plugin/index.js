@@ -119,8 +119,8 @@ function entryFrontmatter(args, version) {
 }
 
 function rebuildSearchIndex(index) {
-  const posting = {}
-  const entries = {}
+  const posting = Object.create(null)
+  const entries = Object.create(null)
   for (const e of index.entries || []) {
     if (e.deprecated) continue
     entries[e.id] = { file: e.file, title: e.title, evidence: e.evidence, category: e.category }
@@ -855,4 +855,5 @@ export async function apply(ctx, config) {
     presentCall: () => ({ card: 'generic', title: 'Library stats', kind: 'read' }),
   })
 }
+
 
