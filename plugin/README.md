@@ -24,6 +24,17 @@ Data is mostly Chinese. English questions work: the agent converts your goal int
 
 ## Quick start
 
+### One command (Windows, PowerShell)
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\install.ps1
+# 或指定代理： -Proxy http://127.0.0.1:7890
+```
+
+`install.ps1`（仓库根目录）会：下载 8 个数据分片 → 合并解压到 `%USERPROFILE%\dsh-experience-data` → 安装插件 tgz → 复制 skill → 验证条数。
+
+### Manual
+
 1. Install DSH desktop.
 2. Download `experience-data.zip` from the [Releases](../../releases) page and unzip it (e.g. `D:\experience-data`).
 3. Install the plugin package: `dsh plugin --profile desktop add dsh-experience-library-2.0.0.tgz`
