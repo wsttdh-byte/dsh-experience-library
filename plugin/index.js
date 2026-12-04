@@ -671,8 +671,8 @@ async function pullSync(root, server, opts = {}) {
 // 条目向量算好写进 library.db。全部就绪前检索走关键词；就绪后自动切混合检索。
 const EMBED_SUBDIR = path.join('models', 'bge-small-zh')
 const EMBED_TEXT_MAX = 500
-const EMBED_BATCH = 128
-const EMBED_TEXT_VERSION = 'embed_text-v1'
+const EMBED_BATCH = 32
+const EMBED_TEXT_VERSION = 'embed_text-v2'
 // BGE 检索约定：query 加前缀、passage 不加（与 165 轮 A/B/C 实验同款）
 const BGE_QUERY_PREFIX = '为这个句子生成表示以用于检索相关文章：'
 let embedState = { status: 'off', dim: 0, total: 0, done: 0, error: '', modelDir: '' }

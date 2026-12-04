@@ -51,7 +51,7 @@ class WordPieceTokenizer:
         buf = []
         def flush():
             if buf:
-                out.extend(buf)
+                out.append("".join(buf))
                 buf.clear()
         for ch in text:
             if ch.strip() == "":
@@ -61,7 +61,7 @@ class WordPieceTokenizer:
                 flush()
                 out.append(ch)
             else:
-                buf.append(ch.lower())
+                buf.append(ch)
         flush()
         return out
 
@@ -123,7 +123,7 @@ def main():
     def embed(texts):
         nonlocal dim
         encs = [tok.encode(t or "") for t in texts]
-        maxlen = min(128, max((len(e) for e in encs), default=8))
+        maxlen = min(256, max((len(e) for e in encs), default=8))
         n = len(encs)
         ids = np.full((n, maxlen), tok.pad_id, dtype=np.int64)
         mask = np.zeros((n, maxlen), dtype=np.int64)

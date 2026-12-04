@@ -66,6 +66,17 @@ v2.2 adds an **optional local vector index** on top of keyword search:
 
 Model files: `models/bge-small-zh/{tokenizer.json, onnx/model_quantized.onnx}`. If they are missing the plugin simply stays on keyword search (`关键词（未安装向量模型）`).
 
+**Embedding text (v2.3+)**: entries are embedded with the C format — `{sg}。关键词：{triggers_zh + triggers_en + aliases}。分类：{category}`. Queries get the BGE retrieval prefix. Fair re-test on the shipped data (same 19,911 candidates, 50 real questions):
+
+| Text used for entries | recall@5 | MRR |
+|---|---|---|
+| title + description | 54.0% | 0.397 |
+| keywords only | 66.0% | 0.522 |
+| **C: sg + keywords + category** | **70.0%** | **0.592** |
+
+Keywords clearly beat plain sentences. (The original controlled test reported 96% vs 74%; that run only added keywords to the 50 target entries, so the gap was inflated.)
+
+
 ## What is inside
 
 | Type | Meaning |
