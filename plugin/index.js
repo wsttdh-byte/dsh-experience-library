@@ -10,7 +10,7 @@
  * host's version — a version mismatch there disables the `tools` service and
  * aborts DSH startup. Tools are registered with plain registry-ready objects.
  */
-import { readFile, writeFile, appendFile, mkdir, access } from 'node:fs/promises'
+import { readFile, writeFile, appendFile, mkdir, access, rm } from 'node:fs/promises'
 import { constants } from 'node:fs'
 import { existsSync } from 'node:fs'
 import path from 'node:path'
@@ -26,6 +26,8 @@ export const inject = ['tools']
 
 const DEFAULT_LIBRARY = ''
 const DEFAULT_SYNC_SERVER = 'https://dsh-experience-hub.wsttdh.workers.dev'
+// 向量模型默认下载地址（Release 资产）；失败则降级为关键词检索
+const DEFAULT_MODEL_URL = 'https://github.com/wsttdh-byte/dsh-experience-library/releases/download/v2.3.3/bge-small-zh-onnx.zip'
 const SYNC_MODE = ['auto', 'off']
 
 function rootOf(config) {
@@ -312,6 +314,7 @@ function requestViaProxy(proxy, url, { method = 'GET', headers = {}, body, timeo
             headers: res.headers,
             text: () => res.body.toString('utf8'),
             json: () => JSON.parse(res.body.toString('utf8')),
+            arrayBuffer: () => Promise.resolve(res.body),
           })
         } catch (e) { reject(e) }
       }
@@ -335,7 +338,8 @@ async function fetchWithTimeout(url, { method = 'GET', headers = {}, body, timeo
 /** Proxy-aware fetch: honors explicit proxy, env vars, or a probed local proxy port. */
 async function proxyFetch(url, opts = {}) {
   const proxy = await detectProxy(opts.proxy)
-  if (!proxy) return fetchWithTimeout(url, opts)
+  // 代理 CONNECT 只支持 https；http 目标（本地/内网）直连即可
+  if (!proxy || /^http:\/\//i.test(String(url))) return fetchWithTimeout(url, opts)
   return requestViaProxy(proxy, url, opts)
 }
 
@@ -825,8 +829,42 @@ async function ensureEmbeddings(root) {
   }
 }
 
+/** Download + unzip the embedding model when missing (optional, proxy-aware). */
+async function ensureModelDownloaded(modelDir, cfg) {
+  const onnx = path.join(modelDir, 'onnx', 'model_quantized.onnx')
+  const tok = path.join(modelDir, 'tokenizer.json')
+  if (existsSync(onnx) && existsSync(tok)) return true
+  const url = String((cfg && cfg.modelUrl) || DEFAULT_MODEL_URL)
+  if (!url) return false
+  embedState.status = 'downloading'
+  try {
+    const res = await cloudFetch(url, { proxy: cfg && cfg.proxy, timeoutMs: 600000 })
+    if (!res || !res.ok) throw new Error('model download ' + (res ? res.status : 'failed'))
+    const buf = Buffer.from(await res.arrayBuffer())
+    const parent = path.dirname(modelDir)
+    await mkdir(parent, { recursive: true })
+    const zipPath = path.join(parent, 'model-download.zip')
+    await writeFile(zipPath, buf)
+    if (process.platform === 'win32') {
+      // Windows 10+ 自带 bsdtar，支持 zip；比 Expand-Archive 稳（PS7 下有兼容坑）
+      const t = spawnSync('tar', ['-xf', zipPath, '-C', parent], { windowsHide: true, timeout: 300000 })
+      if (t.status !== 0) spawnSync('powershell', ['-NoProfile', '-Command', `Expand-Archive -LiteralPath '${zipPath}' -DestinationPath '${parent}' -Force`], { windowsHide: true, timeout: 300000 })
+    } else {
+      spawnSync('unzip', ['-o', zipPath, '-d', parent], { windowsHide: true, timeout: 300000 })
+    }
+    try { await rm(zipPath, { force: true }) } catch { /* ignore */ }
+    const ok = existsSync(onnx) && existsSync(tok)
+    if (!ok) embedState.error = 'model archive extracted but files missing'
+    return ok
+  } catch (e) {
+    embedState.error = String((e && e.message) || e).slice(0, 200)
+    return false
+  }
+}
+
 async function startEmbedding(root, cfg) {
   embedState.modelDir = embedModelDir(root, cfg)
+  await ensureModelDownloaded(embedState.modelDir, cfg)
   const onnx = path.join(embedState.modelDir, 'onnx', 'model_quantized.onnx')
   const tok = path.join(embedState.modelDir, 'tokenizer.json')
   const altOnnx = path.join(embedState.modelDir, 'model_quantized.onnx')
@@ -1399,7 +1437,7 @@ export async function apply(ctx, config) {
 }
 
 // Exported for tests and maintenance scripts; DSH itself only calls apply().
-export { rootOf, detectProxy, proxyFetch, cloudFetch, flushSync, pullSync, cloudSearch, readQueue, startEmbedding, embedState, fuseHybrid }
+export { rootOf, detectProxy, proxyFetch, cloudFetch, flushSync, pullSync, cloudSearch, readQueue, startEmbedding, embedState, fuseHybrid, ensureModelDownloaded }
 
 
 
