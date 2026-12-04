@@ -543,7 +543,11 @@ function expandTerms(terms, synonymMap) {
 
 function searchSqlite(db, query, limit, category, synonymMap) {
   const rawQuery = String(query || '').trim().toLowerCase()
-  const rawTerms = rawQuery.split(/[\s,，。;；:：!?！？、]+/).filter((t) => t.length >= 2).slice(0, 6)
+  let rawTerms = rawQuery.split(/[\s,，。;；:：!?！？、]+/).filter((t) => t.length >= 2).slice(0, 6)
+  // 2 字母英文词（ai/ui/it/to）用 LIKE '%xx%' 会命中大量无关英文单词，丢掉；
+  // 若整个查询只有这类词则保留，避免"AI"这种查询直接空转。
+  const isShortLatin = (t) => t.length < 3 && /^[a-z0-9]+$/i.test(t)
+  if (rawTerms.some((t) => !isShortLatin(t))) rawTerms = rawTerms.filter((t) => !isShortLatin(t))
   if (!rawTerms.length) return []
   const terms = expandTerms(rawTerms, synonymMap || new Map())
   const rawSet = new Set(rawTerms)

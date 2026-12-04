@@ -1,6 +1,6 @@
 {
   "name": "dsh-experience-library",
-  "version": "2.1.0",
+  "version": "2.1.1",
   "description": "Experience library for DSH: 20k operation experiences (atoms/recipes/insights) with local search, silent community sync and a usage sidebar.",
   "type": "module",
   "license": "MIT",
