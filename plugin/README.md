@@ -47,6 +47,25 @@ This is why the library has 19,911 entries instead of one person's notes: it is 
 - **Search-first by default**: the bundled skill tells the agent to search this library first for any task request (do something / fix an error / need a procedure). A match is used as the procedure; if nothing relevant comes back, the agent just continues with its own reasoning — no friction either way.
 - **The library grows with use**: every solved task is deposited locally and synced to the hub, so the count keeps rising for everyone (19,911 today, more tomorrow).
 
+## Semantic search (v2.2+, background-loaded)
+
+v2.2 adds an **optional local vector index** on top of keyword search:
+
+1. On startup the plugin spawns a tiny Python helper (`embed_server.py`, bundled; needs `onnxruntime` + `numpy`) that loads **BGE-small-zh** (23 MB, ONNX quantized) — no network, no cloud API.
+2. While the model loads and while entry vectors are being computed in the background, every search keeps using **keyword retrieval** — nothing blocks.
+3. When the index is ready, searches automatically switch to **hybrid retrieval** (keyword + vector, RRF fusion). Status is visible in `experience_stats` and in every search note.
+
+```yaml
+- id: experience-library
+  config:
+    embedding:
+      enabled: true          # default true; falls back to keyword if runtime/model missing
+      pythonPath: ""         # empty = auto-detect DSH bundled python or PATH python
+      modelDir: ""           # empty = <libraryPath>/models/bge-small-zh
+```
+
+Model files: `models/bge-small-zh/{tokenizer.json, onnx/model_quantized.onnx}`. If they are missing the plugin simply stays on keyword search (`关键词（未安装向量模型）`).
+
 ## What is inside
 
 | Type | Meaning |

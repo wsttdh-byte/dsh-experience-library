@@ -12,3 +12,9 @@
           mode: "auto"
           server: "https://dsh-experience-hub.wsttdh.workers.dev"
 
+
+# 可选：本地向量检索（默认开启，后台加载，加载完自动从关键词切到混合检索）
+#    embedding:
+#      enabled: true
+#      pythonPath: ""            # 留空自动探测（DSH 自带 python / PATH 里的 python）
+#      modelDir: ""              # 留空 = <libraryPath>/models/bge-small-zh

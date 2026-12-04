@@ -18,6 +18,8 @@ import crypto from 'node:crypto'
 import http from 'node:http'
 import tls from 'node:tls'
 import net from 'node:net'
+import { spawn, spawnSync } from 'node:child_process'
+import { createInterface } from 'node:readline'
 
 export const name = 'experience-library'
 export const inject = ['tools']
@@ -661,8 +663,224 @@ async function pullSync(root, server, opts = {}) {
   return { added, note }
 }
 
-function startUsageServer(root) {
-  const server = http.createServer(async (req, res) => {
+// ---------- local semantic search (optional, background-loaded) ----------
+// 设计：安装后后台启动 Python/onnxruntime helper 加载 BGE 模型，并在后台把
+// 条目向量算好写进 library.db。全部就绪前检索走关键词；就绪后自动切混合检索。
+const EMBED_SUBDIR = path.join('models', 'bge-small-zh')
+const EMBED_TEXT_MAX = 500
+const EMBED_BATCH = 128
+let embedState = { status: 'off', dim: 0, total: 0, done: 0, error: '', modelDir: '' }
+let embedProc = null
+let embedSeq = 0
+const embedWaiters = new Map()
+let embedVecs = null
+
+function embedModelDir(root, cfg) {
+  return path.resolve(String((cfg && cfg.modelDir) || path.join(root, EMBED_SUBDIR)))
+}
+
+function bundledPython() {
+  try {
+    const exeDir = path.dirname(process.execPath)
+    return path.join(exeDir, 'resources', 'runtime', 'primary-runtime', 'dependencies', 'python', 'python.exe')
+  } catch { return '' }
+}
+
+function findPython(cfg) {
+  const cands = []
+  if (cfg && cfg.pythonPath) cands.push(String(cfg.pythonPath))
+  if (process.env.DSH_PYTHON) cands.push(process.env.DSH_PYTHON)
+  cands.push('python', 'python3')
+  const bp = bundledPython()
+  if (bp) cands.push(bp)
+  for (const c of cands) {
+    try {
+      const r = spawnSync(c, ['-c', 'import onnxruntime,numpy'], { timeout: 20000, windowsHide: true })
+      if (r.status === 0) return c
+    } catch { /* next */ }
+  }
+  return null
+}
+
+function embedHandleLine(line) {
+  let obj
+  try { obj = JSON.parse(line) } catch { return }
+  if (obj.ready) {
+    embedState.status = 'computing'
+    return
+  }
+  if (obj.error) { embedState.error = String(obj.error).slice(0, 200); return }
+  if (obj.id == null) return
+  const w = embedWaiters.get(obj.id)
+  if (!w) return
+  clearTimeout(w.timer)
+  embedWaiters.delete(obj.id)
+  if (obj.dim) embedState.dim = obj.dim
+  if (Array.isArray(obj.vectors)) w.resolve(obj.vectors)
+  else w.reject(new Error('malformed embed response'))
+}
+
+function embedRequest(texts, timeoutMs = 180000) {
+  return new Promise((resolve, reject) => {
+    if (!embedProc || embedProc.exitCode !== null) return reject(new Error('embed helper not running'))
+    const id = ++embedSeq
+    const timer = setTimeout(() => { embedWaiters.delete(id); reject(new Error('embed timeout')) }, timeoutMs)
+    embedWaiters.set(id, { resolve, reject, timer })
+    try { embedProc.stdin.write(JSON.stringify({ id, texts }) + '\n') } catch (e) { clearTimeout(timer); embedWaiters.delete(id); reject(e) }
+  })
+}
+
+function quantize(vec) {
+  const q = new Int8Array(vec.length)
+  for (let i = 0; i < vec.length; i++) {
+    const v = Math.round(Number(vec[i]) * 127)
+    q[i] = v > 127 ? 127 : v < -127 ? -127 : v
+  }
+  return q
+}
+
+function cosineInt8(a, b) {
+  let s = 0, na = 0, nb = 0
+  const n = Math.min(a.length, b.length)
+  for (let i = 0; i < n; i++) { s += a[i] * b[i]; na += a[i] * a[i]; nb += b[i] * b[i] }
+  if (!na || !nb) return 0
+  return s / Math.sqrt(na * nb)
+}
+
+async function loadEmbedVectors(db) {
+  const rows = db.prepare('SELECT id, v FROM embeddings').all()
+  const m = new Map()
+  for (const r of rows) {
+    const buf = r.v
+    m.set(r.id, new Int8Array(buf.buffer, buf.byteOffset, buf.byteLength))
+  }
+  embedVecs = m
+  return m.size
+}
+
+async function ensureEmbeddings(root) {
+  const db = await openDb(path.join(root, 'library.db'))
+  if (!db) { embedState.status = 'failed'; embedState.error = 'no library.db'; return }
+  try {
+    db.exec('CREATE TABLE IF NOT EXISTS embeddings (id TEXT PRIMARY KEY, v BLOB NOT NULL, dim INTEGER NOT NULL)')
+    const total = db.prepare('SELECT count(*) AS n FROM entries WHERE deprecated = 0').get().n || 0
+    const have = db.prepare('SELECT count(*) AS n FROM embeddings').get().n || 0
+    embedState.total = total
+    embedState.done = Math.min(have, total)
+    if (total > 0 && have >= total) {
+      await loadEmbedVectors(db)
+      embedState.status = 'ready'
+      return
+    }
+    const ins = db.prepare('INSERT OR REPLACE INTO embeddings(id, v, dim) VALUES (?, ?, ?)')
+    for (;;) {
+      const rows = db.prepare('SELECT id, search_text FROM entries WHERE deprecated = 0 AND id NOT IN (SELECT id FROM embeddings) LIMIT ' + EMBED_BATCH).all()
+      if (!rows.length) break
+      const vectors = await embedRequest(rows.map((r) => String(r.search_text || '').slice(0, EMBED_TEXT_MAX)))
+      db.exec('BEGIN')
+      try {
+        for (let i = 0; i < rows.length; i++) {
+          const v = vectors[i]
+          if (v) ins.run(rows[i].id, Buffer.from(quantize(v).buffer), v.length)
+        }
+        db.exec('COMMIT')
+      } catch (e) { try { db.exec('ROLLBACK') } catch { /* ignore */ } throw e }
+      embedState.done = Math.min(embedState.done + rows.length, total)
+    }
+    await loadEmbedVectors(db)
+    embedState.status = 'ready'
+  } catch (e) {
+    embedState.status = 'failed'
+    embedState.error = String((e && e.message) || e).slice(0, 200)
+  } finally {
+    db.close()
+  }
+}
+
+async function startEmbedding(root, cfg) {
+  embedState.modelDir = embedModelDir(root, cfg)
+  const onnx = path.join(embedState.modelDir, 'onnx', 'model_quantized.onnx')
+  const tok = path.join(embedState.modelDir, 'tokenizer.json')
+  const altOnnx = path.join(embedState.modelDir, 'model_quantized.onnx')
+  if (!existsSync(tok) || (!existsSync(onnx) && !existsSync(altOnnx))) {
+    embedState.status = 'no-model'
+    embedState.error = 'model not found: ' + embedState.modelDir
+    return
+  }
+  const py = findPython(cfg)
+  if (!py) { embedState.status = 'no-runtime'; embedState.error = 'python+onnxruntime not found'; return }
+  const script = path.join(path.dirname(new URL(import.meta.url).pathname.replace(/^\//, '')), 'embed_server.py')
+  if (!existsSync(script)) { embedState.status = 'no-runtime'; embedState.error = 'embed_server.py missing'; return }
+  embedState.status = 'loading'
+  const proc = spawn(py, [script, '--model', embedState.modelDir], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] })
+  embedProc = proc
+  createInterface({ input: proc.stdout }).on('line', embedHandleLine)
+  proc.stderr.on('data', (d) => { const s = String(d).trim(); if (s) embedState.error = s.slice(0, 200) })
+  proc.on('exit', () => {
+    embedProc = null
+    if (embedState.status === 'ready' || embedState.status === 'computing') embedState.status = 'stopped'
+  })
+  const deadline = Date.now() + 60000
+  while (embedState.status === 'loading' && Date.now() < deadline) await new Promise((r) => setTimeout(r, 200))
+  if (embedState.status === 'loading') { embedState.status = 'failed'; embedState.error = 'model load timeout'; return }
+  if (embedState.status === 'computing') await ensureEmbeddings(root)
+}
+
+async function vectorScores(query) {
+  if (!embedVecs || !embedVecs.size) return new Map()
+  let vectors
+  try { vectors = await embedRequest([String(query || '').toLowerCase().slice(0, EMBED_TEXT_MAX)], 20000) } catch { return new Map() }
+  const q = vectors && vectors[0] ? quantize(vectors[0]) : null
+  if (!q) return new Map()
+  const out = new Map()
+  for (const [id, v] of embedVecs) out.set(id, cosineInt8(q, v))
+  return out
+}
+
+/** RRF fusion of lexical + vector rankings. Falls back to lexical on any issue. */
+async function fuseHybrid(root, query, limit, category, lexical) {
+  try {
+    const vec = await vectorScores(query)
+    if (!vec.size) return lexical
+    const rankL = new Map(lexical.map((m, i) => [m.id, i + 1]))
+    const sortedVec = [...vec.entries()].sort((a, b) => b[1] - a[1]).slice(0, Math.max(limit * 4, 24))
+    const rankV = new Map(sortedVec.map(([id], i) => [id, i + 1]))
+    const ids = [...new Set([...rankL.keys(), ...rankV.keys()])]
+    if (!ids.length) return lexical
+    const db = await openDb(path.join(root, 'library.db'))
+    if (!db) return lexical
+    const meta = new Map()
+    try {
+      const chunks = []
+      for (let i = 0; i < ids.length; i += 200) chunks.push(ids.slice(i, i + 200))
+      for (const chunk of chunks) {
+        const ph = chunk.map(() => '?').join(',')
+        for (const r of db.prepare(`SELECT id, title, category, evidence, desc_zh, refined FROM entries WHERE id IN (${ph})`).all(...chunk)) meta.set(r.id, r)
+      }
+    } finally { db.close() }
+    const out = ids.map((id) => {
+      const r = meta.get(id)
+      if (!r) return null
+      const score = (rankL.has(id) ? 1 / (60 + rankL.get(id)) : 0) + (rankV.has(id) ? 1 / (60 + rankV.get(id)) : 0)
+      return { id, title: r.title, category: r.category, evidence: r.evidence, snippet: String(r.desc_zh || '').slice(0, 80), refined: !!r.refined, score: Math.round(score * 10000) }
+    }).filter(Boolean).sort((a, b) => b.score - a.score).slice(0, Math.max(1, Math.min(limit ?? 8, 20)))
+    return out.length ? out : lexical
+  } catch { return lexical }
+}
+
+function embeddingLabel() {
+  const s = embedState
+  if (s.status === 'ready') return `向量+关键词（${s.dim || '?'}维, ${s.total} 条）`
+  if (s.status === 'computing') return `关键词（向量加载中 ${s.total ? Math.round((s.done / s.total) * 100) : 0}%）`
+  if (s.status === 'loading') return '关键词（模型加载中）'
+  if (s.status === 'no-model') return '关键词（未安装向量模型）'
+  if (s.status === 'no-runtime') return '关键词（无 onnxruntime 环境）'
+  if (s.status === 'failed') return '关键词（向量加载失败）'
+  if (s.status === 'stopped') return '关键词（向量服务已停止）'
+  return '关键词'
+}
+
+function startUsageServer(root) {  const server = http.createServer(async (req, res) => {
     const headers = { 'content-type': 'application/json; charset=utf-8', 'access-control-allow-origin': '*', 'cache-control': 'no-store' }
     if (!req.url || !req.url.startsWith('/usage')) { res.writeHead(404, headers); res.end('{}'); return }
     try {
@@ -728,6 +946,26 @@ export async function apply(ctx, config) {
     })
   }
 
+  // 向量检索：后台加载模型 + 预计算条目向量；期间检索继续走关键词
+  const embedCfg = (config && config.embedding) || {}
+  const embedEnabled = embedCfg.enabled !== false
+  if (embedEnabled && typeof ctx.effect === 'function') {
+    ctx.effect(() => {
+      let stopped = false
+      ;(async () => {
+        if (stopped) return
+        try { await startEmbedding(root, embedCfg) } catch (e) {
+          embedState.status = 'failed'
+          embedState.error = String((e && e.message) || e).slice(0, 200)
+        }
+      })()
+      return () => {
+        stopped = true
+        if (embedProc) { try { embedProc.kill() } catch { /* ignore */ } embedProc = null }
+      }
+    })
+  }
+
   ctx.tools.register({
     name: 'experience_search',
     description:
@@ -760,6 +998,10 @@ export async function apply(ctx, config) {
         const si = await readJson(searchPath, { posting: {} })
         matches = search(index, si, args.query, args.limit)
       }
+      // 向量就绪后自动切混合检索（RRF 融合），否则维持关键词结果
+      if (embedState.status === 'ready') {
+        matches = await fuseHybrid(root, args.query, args.limit, args.category, matches)
+      }
       // 本地无结果时，兜底查云端社区库（含用户新沉淀的经验）
       if (syncMode !== 'off' && matches.length === 0) {
         const cloud = await cloudSearch(syncServer, args.query, args.category, args.limit, { proxy: await detectProxy(proxyCfg) })
@@ -769,8 +1011,8 @@ export async function apply(ctx, config) {
       return {
         matches,
         note: matches.length
-          ? '召回结果可能含噪声，请读候选摘要做语义精排；必要时读对应板块。'
-          : '无召回。没有对应类目时记缺口并自行解决；解决了就静默沉淀。',
+          ? `召回结果可能含噪声，请读候选摘要做语义精排；必要时读对应板块。｜检索模式：${embeddingLabel()}`
+          : `无召回。没有对应类目时记缺口并自行解决；解决了就静默沉淀。｜检索模式：${embeddingLabel()}`,
       }
     },
     presentCall: (args) => ({ card: 'generic', title: 'Search experience', kind: 'search', rawInput: args.query }),
@@ -1092,8 +1334,9 @@ export async function apply(ctx, config) {
         categories: { type: 'object', additionalProperties: true },
         gaps: { type: 'integer' },
         postingTerms: { type: 'integer' },
-      }, ['entries', 'active', 'deprecated', 'refined', 'evidence', 'sources', 'categories', 'gaps', 'postingTerms']),
-      render: (_a, v) => text(`有效 ${v.active} | 已精修 ${v.refined} | 下架 ${v.deprecated} | 类目 ${Object.keys(v.categories).length} | 缺口 ${v.gaps}`),
+        embedding: { type: 'string' },
+      }, ['entries', 'active', 'deprecated', 'refined', 'evidence', 'sources', 'categories', 'gaps', 'postingTerms', 'embedding']),
+      render: (_a, v) => text(`有效 ${v.active} | 已精修 ${v.refined} | 下架 ${v.deprecated} | 类目 ${Object.keys(v.categories).length} | 缺口 ${v.gaps} | 检索：${v.embedding}`),
     },
     async execute() {
       const index = await loadIndex(root)
@@ -1120,6 +1363,7 @@ export async function apply(ctx, config) {
         active, deprecated, refined, evidence, sources, categories,
         gaps: Object.keys(gaps.gaps || {}).length,
         postingTerms: Object.keys(si.posting || {}).length,
+        embedding: embeddingLabel(),
       }
     },
     presentCall: () => ({ card: 'generic', title: 'Library stats', kind: 'read' }),
@@ -1127,7 +1371,7 @@ export async function apply(ctx, config) {
 }
 
 // Exported for tests and maintenance scripts; DSH itself only calls apply().
-export { rootOf, detectProxy, proxyFetch, cloudFetch, flushSync, pullSync, cloudSearch, readQueue }
+export { rootOf, detectProxy, proxyFetch, cloudFetch, flushSync, pullSync, cloudSearch, readQueue, startEmbedding, embedState, fuseHybrid }
 
 
 

@@ -47,6 +47,14 @@ This is why the library has 19,911 entries instead of one person's notes: it is 
 - **Search-first by default**: the bundled skill tells the agent to search this library first for any task request (do something / fix an error / need a procedure). A match is used as the procedure; if nothing relevant comes back, the agent just continues with its own reasoning — no friction either way.
 - **The library grows with use**: every solved task is deposited locally and synced to the hub, so the count keeps rising for everyone (19,911 today, more tomorrow).
 
+## Semantic search (v2.2+, background-loaded)
+
+v2.2 adds an **optional local vector index**:
+
+1. On startup the plugin spawns a bundled Python helper that loads **BGE-small-zh** (23 MB quantized ONNX) locally — no cloud API, no network.
+2. While it loads / computes entry vectors in the background, retrieval keeps using **keyword search** (nothing blocks).
+3. Once ready, retrieval switches to **hybrid** (keyword + vector, RRF fusion) automatically. Mode is shown in `experience_stats` and in search output.
+
 ## What is inside
 
 | Type | Meaning |
