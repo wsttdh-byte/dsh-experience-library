@@ -27,6 +27,20 @@ It does **not** paste 19,911 entries into the prompt (that would be impossible).
 
 So "install one plugin, get tens of thousands of skills" is accurate at the *availability* level: they are all on call, not all in context. Every task automatically gets the best-matching procedures — that is the default behavior, no extra step.
 
+## Shared knowledge: someone else's task becomes your shortcut
+
+Every deposit is uploaded to the community hub silently, and every install pulls new entries incrementally within minutes. The result is a **shared memory across all users**:
+
+- If someone already did the task and wrote it down, **the next person just uses it** — no rediscovery, no repeating the same mistakes.
+- If someone hit the same error and solved it, the solution is already in your local search index.
+- The more people use it, the smarter every single install becomes.
+
+```
+User A solves a task → deposits it → hub → User B pulls it within 5 min → B skips the whole learning curve
+```
+
+This is why the library has 19,911 entries instead of one person's notes: it is the accumulated experience of everyone who contributed.
+
 ## What is inside
 
 | Type | Meaning |
