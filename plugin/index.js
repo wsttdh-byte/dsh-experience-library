@@ -436,9 +436,12 @@ async function flushSync(root, server, deviceId, opts = {}) {
       const payload = scrubEntry(e)
       // 社区副本也要能检索到：补 embed_text / sg（公开索引里可能没有这两个字段）
       payload.sg = payload.sg || String(payload.description || '').slice(0, 40)
-      payload.embed_text = [payload.title, payload.description, payload.sg,
-        ...(payload.triggers || []), ...(payload.aliases || []), ...(payload.tags || [])]
-        .filter(Boolean).join('。').slice(0, 400)
+      // 已有的 C 格式 embed_text（sg。关键词：…。分类：…）优先上传；缺失时才按同公式补
+      if (!payload.embed_text) {
+        payload.embed_text = [payload.sg,
+          '关键词：' + [...(payload.triggers_zh || []), ...(payload.triggers_en || []), ...(payload.triggers || []), ...(payload.aliases || [])].join(' '),
+          '分类：' + (payload.category || '')].filter(Boolean).join('。').slice(0, 500)
+      }
       batch.push({ entry: payload, version: e.version || 1, evidence: e.evidence || 'L0', device: deviceId })
     }
     if (!batch.length) continue
@@ -669,6 +672,9 @@ async function pullSync(root, server, opts = {}) {
 const EMBED_SUBDIR = path.join('models', 'bge-small-zh')
 const EMBED_TEXT_MAX = 500
 const EMBED_BATCH = 128
+const EMBED_TEXT_VERSION = 'embed_text-v1'
+// BGE 检索约定：query 加前缀、passage 不加（与 165 轮 A/B/C 实验同款）
+const BGE_QUERY_PREFIX = '为这个句子生成表示以用于检索相关文章：'
 let embedState = { status: 'off', dim: 0, total: 0, done: 0, error: '', modelDir: '' }
 let embedProc = null
 let embedSeq = 0
@@ -763,6 +769,14 @@ async function ensureEmbeddings(root) {
   if (!db) { embedState.status = 'failed'; embedState.error = 'no library.db'; return }
   try {
     db.exec('CREATE TABLE IF NOT EXISTS embeddings (id TEXT PRIMARY KEY, v BLOB NOT NULL, dim INTEGER NOT NULL)')
+    db.exec('CREATE TABLE IF NOT EXISTS embeddings_meta (k TEXT PRIMARY KEY, v TEXT)')
+    // 向量文本版本：165 轮实验结论是 C 格式（sg。关键词：tz+te+al。分类：cat）最好，
+    // 版本变化时旧向量作废重算。
+    const meta = db.prepare("SELECT v FROM embeddings_meta WHERE k = 'text_version'").get()
+    if (!meta || meta.v !== EMBED_TEXT_VERSION) {
+      db.exec('DELETE FROM embeddings')
+      db.prepare("INSERT OR REPLACE INTO embeddings_meta(k, v) VALUES ('text_version', ?)").run(EMBED_TEXT_VERSION)
+    }
     const total = db.prepare('SELECT count(*) AS n FROM entries WHERE deprecated = 0').get().n || 0
     const have = db.prepare('SELECT count(*) AS n FROM embeddings').get().n || 0
     embedState.total = total
@@ -772,11 +786,25 @@ async function ensureEmbeddings(root) {
       embedState.status = 'ready'
       return
     }
+    // 优先用索引里的 C 格式 embed_text；缺失时按同一公式现拼，再退 search_text
+    const index = await loadIndex(root)
+    const embedText = new Map()
+    for (const e of index.entries || []) {
+      if (!e || e.deprecated) continue
+      let t = e.embed_text
+      if (!t) {
+        const kw = [...(e.triggers_zh || []), ...(e.triggers_en || []), ...(e.triggers || []), ...(e.aliases || [])].filter(Boolean).join(' ')
+        const sg = e.sg || e.description_zh || e.description || ''
+        t = [sg, kw ? '关键词：' + kw : '', e.category ? '分类：' + e.category : ''].filter(Boolean).join('。')
+      }
+      if (t) embedText.set(e.id, String(t).slice(0, EMBED_TEXT_MAX))
+    }
     const ins = db.prepare('INSERT OR REPLACE INTO embeddings(id, v, dim) VALUES (?, ?, ?)')
     for (;;) {
       const rows = db.prepare('SELECT id, search_text FROM entries WHERE deprecated = 0 AND id NOT IN (SELECT id FROM embeddings) LIMIT ' + EMBED_BATCH).all()
       if (!rows.length) break
-      const vectors = await embedRequest(rows.map((r) => String(r.search_text || '').slice(0, EMBED_TEXT_MAX)))
+      const texts = rows.map((r) => embedText.get(r.id) || String(r.search_text || '').slice(0, EMBED_TEXT_MAX))
+      const vectors = await embedRequest(texts)
       db.exec('BEGIN')
       try {
         for (let i = 0; i < rows.length; i++) {
@@ -829,7 +857,7 @@ async function startEmbedding(root, cfg) {
 async function vectorScores(query) {
   if (!embedVecs || !embedVecs.size) return new Map()
   let vectors
-  try { vectors = await embedRequest([String(query || '').toLowerCase().slice(0, EMBED_TEXT_MAX)], 20000) } catch { return new Map() }
+  try { vectors = await embedRequest([BGE_QUERY_PREFIX + String(query || '').slice(0, EMBED_TEXT_MAX)], 20000) } catch { return new Map() }
   const q = vectors && vectors[0] ? quantize(vectors[0]) : null
   if (!q) return new Map()
   const out = new Map()
