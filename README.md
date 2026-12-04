@@ -41,6 +41,12 @@ User A solves a task → deposits it → hub → User B pulls it within 5 min �
 
 This is why the library has 19,911 entries instead of one person's notes: it is the accumulated experience of everyone who contributed.
 
+## Always on, growing every day
+
+- **Every session, every project**: the plugin is installed at the profile level, so all DSH sessions get the tools automatically — nothing to enable per task.
+- **Search-first by default**: the bundled skill tells the agent to search this library first for any task request (do something / fix an error / need a procedure). A match is used as the procedure; if nothing relevant comes back, the agent just continues with its own reasoning — no friction either way.
+- **The library grows with use**: every solved task is deposited locally and synced to the hub, so the count keeps rising for everyone (19,911 today, more tomorrow).
+
 ## What is inside
 
 | Type | Meaning |
