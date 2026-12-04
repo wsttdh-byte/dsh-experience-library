@@ -51,6 +51,25 @@ After each deposition the plugin uploads the entry to the community hub in the b
 
 You can disable it: set `sync.mode: "off"` in the plugin config.
 
+### Behind a proxy (v2.1+)
+
+Node's `fetch` ignores the system proxy, so on proxy-only networks sync used to fail silently. v2.1 resolves a proxy automatically, in this order:
+
+1. explicit `proxy` config (`http://127.0.0.1:7890`)
+2. `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY`
+3. probing common local ports (7890, 7897, 10809, 10808, 1080, 8080, 8118, 8888, 3128)
+
+```yaml
+- id: experience-library
+  config:
+    sync:
+      mode: "auto"
+      server: "https://dsh-experience-hub.wsttdh.workers.dev"
+    proxy: "http://127.0.0.1:7890"   # 可选；留空自动探测
+```
+
+Sync reliability in v2.1: uploads run in batches of 50 with per-id queue dedupe, a failed batch stays queued for the next 5-minute cycle (never loses deposits), and incremental pulls upsert community entries into the local search DB so they show up in local search immediately. `experience_sync` also gained `action=pull` and reports the detected proxy.
+
 See [DISCLAIMER.md](DISCLAIMER.md) for privacy and content policy.
 
 ## Server (optional)

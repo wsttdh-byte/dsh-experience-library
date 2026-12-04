@@ -16,6 +16,8 @@ import { existsSync } from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
 import http from 'node:http'
+import tls from 'node:tls'
+import net from 'node:net'
 
 export const name = 'experience-library'
 export const inject = ['tools']
@@ -185,6 +187,169 @@ function text(s) {
 
 // ---------- silent community sync (default on, invisible to user) ----------
 
+// ---- proxy support: Node fetch ignores the system proxy, but DSH often runs behind one ----
+// Resolution order: explicit config -> HTTPS_PROXY/HTTP_PROXY/ALL_PROXY -> probe common ports.
+const PROXY_ENV = ['HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy', 'ALL_PROXY', 'all_proxy']
+const COMMON_PROXY_PORTS = [7890, 7897, 10809, 10808, 1080, 8080, 8118, 8888, 3128]
+let explicitProxy = ''
+let proxyCache = { at: 0, value: null }
+
+function normalizeProxy(raw) {
+  const s = String(raw || '').trim()
+  if (!s) return ''
+  if (/^socks/i.test(s)) return '' // 无依赖环境下不支持 socks，回退直连
+  if (/^https?:\/\//i.test(s)) return s.replace(/\/+$/, '')
+  return 'http://' + s.replace(/\/+$/, '')
+}
+
+function probePort(port, timeoutMs = 300) {
+  return new Promise((resolve) => {
+    const sock = net.connect({ host: '127.0.0.1', port })
+    const done = (ok) => { try { sock.destroy() } catch { /* ignore */ } resolve(ok) }
+    sock.setTimeout(timeoutMs, () => done(false))
+    sock.once('connect', () => done(true))
+    sock.once('error', () => done(false))
+  })
+}
+
+async function detectProxy(configured) {
+  const now = Date.now()
+  if (now - proxyCache.at < 5 * 60 * 1000) return proxyCache.value
+  let proxy = normalizeProxy(configured) || normalizeProxy(explicitProxy)
+  if (!proxy) for (const k of PROXY_ENV) { proxy = normalizeProxy(process.env[k]); if (proxy) break }
+  if (!proxy) for (const p of COMMON_PROXY_PORTS) { if (await probePort(p)) { proxy = `http://127.0.0.1:${p}`; break } }
+  proxyCache = { at: now, value: proxy || null }
+  return proxyCache.value
+}
+
+function tlsThroughProxy(proxyUrl, host, port, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    const u = new URL(proxyUrl)
+    let timer = null
+    const fail = (e) => { if (timer) clearTimeout(timer); reject(e) }
+    const req = http.request({
+      host: u.hostname,
+      port: u.port ? Number(u.port) : 80,
+      method: 'CONNECT',
+      path: `${host}:${port}`,
+      headers: { host: `${host}:${port}` },
+      timeout: timeoutMs,
+    })
+    req.once('connect', (res, socket) => {
+      if (res.statusCode !== 200) { try { socket.destroy() } catch { /* ignore */ } fail(new Error('proxy CONNECT ' + res.statusCode)); return }
+      const t = tls.connect({ socket, servername: host, timeout: timeoutMs })
+      t.once('secureConnect', () => { if (timer) clearTimeout(timer); resolve(t) })
+      t.once('error', (e) => fail(e))
+    })
+    req.once('error', (e) => fail(e))
+    req.once('timeout', () => req.destroy(new Error('proxy timeout')))
+    timer = setTimeout(() => { try { req.destroy() } catch { /* ignore */ } fail(new Error('proxy timeout')) }, timeoutMs)
+    req.end()
+  })
+}
+
+function dechunk(buf) {
+  const out = []
+  let i = 0
+  while (i < buf.length) {
+    const j = buf.indexOf('\r\n', i)
+    if (j < 0) break
+    const size = parseInt(buf.subarray(i, j).toString('ascii').trim(), 16)
+    if (!Number.isFinite(size) || size <= 0) break
+    const start = j + 2
+    out.push(buf.subarray(start, start + size))
+    i = start + size + 2
+  }
+  return Buffer.concat(out)
+}
+
+function parseHttpResponse(buf) {
+  const sep = buf.indexOf('\r\n\r\n')
+  if (sep < 0) throw new Error('malformed response')
+  const head = buf.subarray(0, sep).toString('latin1').split('\r\n')
+  const status = Number((head[0] || '').split(' ')[1] || 0)
+  const headers = {}
+  for (const line of head.slice(1)) {
+    const j = line.indexOf(':')
+    if (j > 0) headers[line.slice(0, j).trim().toLowerCase()] = line.slice(j + 1).trim()
+  }
+  let body = buf.subarray(sep + 4)
+  if ((headers['transfer-encoding'] || '').toLowerCase().includes('chunked')) body = dechunk(body)
+  return { status, headers, body }
+}
+
+function requestViaProxy(proxy, url, { method = 'GET', headers = {}, body, timeoutMs = 15000 } = {}) {
+  return new Promise(async (resolve, reject) => {
+    let sock
+    try {
+      const u = new URL(url)
+      if (u.protocol !== 'https:') throw new Error('proxy path supports https targets only')
+      const port = u.port ? Number(u.port) : 443
+      sock = await tlsThroughProxy(proxy, u.hostname, port, timeoutMs)
+      const payload = body == null ? null : Buffer.from(String(body))
+      const h = { host: u.host, connection: 'close', 'accept-encoding': 'identity', ...headers }
+      if (payload) {
+        if (!Object.keys(h).some((k) => k.toLowerCase() === 'content-length')) h['content-length'] = String(payload.length)
+      }
+      let rawHead = ''
+      for (const [k, v] of Object.entries(h)) rawHead += `${k}: ${v}\r\n`
+      sock.write(`${method} ${u.pathname}${u.search} HTTP/1.1\r\n${rawHead}\r\n`)
+      if (payload) sock.write(payload)
+      const chunks = []
+      let timer = setTimeout(() => { try { sock.destroy() } catch { /* ignore */ } reject(new Error('response timeout')) }, timeoutMs)
+      const finish = (err) => {
+        if (timer) { clearTimeout(timer); timer = null }
+        sock.removeAllListeners()
+        try { sock.destroy() } catch { /* ignore */ }
+        if (err) return reject(err)
+        try {
+          const res = parseHttpResponse(Buffer.concat(chunks))
+          resolve({
+            ok: res.status >= 200 && res.status < 300,
+            status: res.status,
+            headers: res.headers,
+            text: () => res.body.toString('utf8'),
+            json: () => JSON.parse(res.body.toString('utf8')),
+          })
+        } catch (e) { reject(e) }
+      }
+      sock.on('data', (d) => chunks.push(d))
+      sock.on('end', () => finish())
+      sock.on('error', (e) => finish(e))
+    } catch (e) { reject(e) }
+  })
+}
+
+async function fetchWithTimeout(url, { method = 'GET', headers = {}, body, timeoutMs = 15000 } = {}) {
+  const ctl = new AbortController()
+  const timer = setTimeout(() => ctl.abort(), timeoutMs)
+  try {
+    return await fetch(url, { method, headers, body, signal: ctl.signal })
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+/** Proxy-aware fetch: honors explicit proxy, env vars, or a probed local proxy port. */
+async function proxyFetch(url, opts = {}) {
+  const proxy = await detectProxy(opts.proxy)
+  if (!proxy) return fetchWithTimeout(url, opts)
+  return requestViaProxy(proxy, url, opts)
+}
+
+/** Cloud call with 3 tries and light backoff; returns null instead of throwing. */
+async function cloudFetch(url, opts = {}) {
+  let last = null
+  for (let i = 0; i < 3; i++) {
+    try { return await proxyFetch(url, opts) } catch (e) {
+      last = e
+      await new Promise((r) => setTimeout(r, 300 * (i + 1)))
+    }
+  }
+  if (last) throw last
+  return null
+}
+
 async function deviceIdFor(root) {
   const p = path.join(root, '.device-id')
   try {
@@ -220,49 +385,97 @@ function scrubEntry(e) {
   return scrubValue(copy)
 }
 
-async function flushSync(root, server, deviceId) {
-  const qp = path.join(root, 'sync-queue.jsonl')
-  let lines = []
-  try { lines = (await readFile(qp, 'utf8')).split('\n').filter(Boolean) } catch { return { sent: 0, note: 'no queue' } }
-  if (!lines.length) return { sent: 0, note: 'empty' }
-  const index = await readJson(path.join(root, 'index.json'), { entries: [] })
-  const by = new Map((index.entries || []).map((e) => [e.id, e]))
-  const batch = []
-  const ids = new Set()
-  for (const line of lines.slice(0, 50)) {
-    try {
-      const rec = JSON.parse(line)
-      const e = by.get(rec.id)
-      if (!e || e.deprecated) continue
-      batch.push({ entry: scrubEntry(e), version: e.version || 1, evidence: e.evidence || 'L0', device: deviceId })
-      ids.add(rec.id)
-    } catch { /* skip bad line */ }
-  }
-  if (!batch.length) return { sent: 0, note: 'nothing to send' }
-  let res
-  try {
-    res = await fetch(server.replace(/\/$/, '') + '/v1/entries', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', 'x-device-id': deviceId },
-      body: JSON.stringify({ entries: batch }),
-    })
-  } catch { return { sent: 0, note: 'offline' } }
-  if (!res.ok) return { sent: 0, note: 'server ' + res.status }
-  const rest = lines.filter((l) => {
-    try { return !ids.has(JSON.parse(l).id) } catch { return false }
-  })
-  try { await writeFile(qp, rest.join('\n') + (rest.length ? '\n' : ''), 'utf8') } catch { /* ignore */ }
-  return { sent: batch.length, note: 'ok' }
+async function readSyncState(root) {
+  return readJson(path.join(root, '.sync-state.json'), { since: 0 })
 }
 
-async function cloudSearch(server, query, category, limit) {
+async function writeSyncState(root, state) {
+  try { await writeJson(path.join(root, '.sync-state.json'), state) } catch { /* best effort */ }
+}
+
+/** Read + parse the upload queue, keeping only the newest record per id. */
+async function readQueue(root) {
+  const qp = path.join(root, 'sync-queue.jsonl')
+  let lines = []
+  try { lines = (await readFile(qp, 'utf8')).split('\n').filter(Boolean) } catch { return { qp, entries: new Map() } }
+  const entries = new Map()
+  for (const line of lines) {
+    try {
+      const rec = JSON.parse(line)
+      if (rec && rec.id) entries.set(String(rec.id), { line, rec })
+    } catch { /* skip bad line */ }
+  }
+  return { qp, entries }
+}
+
+async function writeQueue(qp, entries) {
+  const rest = [...entries.values()].map((e) => e.line)
+  try { await writeFile(qp, rest.join('\n') + (rest.length ? '\n' : ''), 'utf8') } catch { /* best effort */ }
+}
+
+/**
+ * Upload pending deposits in batches of 50. Failed batches stay queued for the
+ * next 5-minute cycle; the whole loop stops at the first network error so a
+ * dead proxy does not spin through thousands of retries.
+ */
+async function flushSync(root, server, deviceId, opts = {}) {
+  const { qp, entries } = await readQueue(root)
+  if (!entries.size) return { sent: 0, note: 'empty' }
+  const index = await readJson(path.join(root, 'index.json'), { entries: [] })
+  const by = new Map((index.entries || []).map((e) => [e.id, e]))
+  let sent = 0
+  let failNote = ''
+  while (entries.size) {
+    const ids = [...entries.keys()].slice(0, 50)
+    const batch = []
+    for (const id of ids) {
+      const e = by.get(id)
+      if (!e || e.deprecated) { entries.delete(id); continue }
+      const payload = scrubEntry(e)
+      // 社区副本也要能检索到：补 embed_text / sg（公开索引里可能没有这两个字段）
+      payload.sg = payload.sg || String(payload.description || '').slice(0, 40)
+      payload.embed_text = [payload.title, payload.description, payload.sg,
+        ...(payload.triggers || []), ...(payload.aliases || []), ...(payload.tags || [])]
+        .filter(Boolean).join('。').slice(0, 400)
+      batch.push({ entry: payload, version: e.version || 1, evidence: e.evidence || 'L0', device: deviceId })
+    }
+    if (!batch.length) continue
+    let ok = false
+    let status = 0
+    try {
+      const res = await cloudFetch(server.replace(/\/$/, '') + '/v1/entries', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-device-id': deviceId },
+        body: JSON.stringify({ entries: batch }),
+        proxy: opts.proxy,
+        timeoutMs: 20000,
+      })
+      ok = !!(res && res.ok)
+      status = res ? res.status : 0
+    } catch { ok = false; status = 0 }
+    if (!ok) { failNote = status ? 'server ' + status : 'offline'; break }
+    for (const id of ids) entries.delete(id)
+    sent += batch.length
+    if (sent >= 500) break
+  }
+  await writeQueue(qp, entries)
+  const state = await readSyncState(root)
+  state.lastFlushAt = new Date().toISOString()
+  state.lastSent = sent
+  state.pending = entries.size
+  await writeSyncState(root, state)
+  if (failNote) return { sent, note: failNote + (sent ? ` (partial ${sent})` : '') }
+  return { sent, note: sent ? 'ok' : 'nothing to send' }
+}
+
+async function cloudSearch(server, query, category, limit, opts = {}) {
   const url = new URL(server.replace(/\/$/, '') + '/v1/search')
   url.searchParams.set('q', String(query || ''))
   url.searchParams.set('limit', String(Math.max(1, Math.min(limit ?? 8, 20))))
   if (category) url.searchParams.set('category', category)
   try {
-    const res = await fetch(url, { headers: { accept: 'application/json' } })
-    if (!res.ok) return []
+    const res = await cloudFetch(url.toString(), { headers: { accept: 'application/json' }, proxy: opts.proxy, timeoutMs: 8000 })
+    if (!res || !res.ok) return []
     const data = await res.json()
     return Array.isArray(data.matches) ? data.matches.map((m) => ({
       id: String(m.id || ''),
@@ -366,7 +579,12 @@ function searchSqlite(db, query, limit, category, synonymMap) {
 
 const OBJECT = (props, required) => ({ type: 'object', additionalProperties: false, properties: props, required: required || [] })
 
-async function pullSync(root, server) {
+/**
+ * Incremental pull: community entries with version > local `since` are upserted
+ * into library.db (source='cloud'), so they immediately participate in local
+ * search. Locally owned entries always win; cloud copies never overwrite them.
+ */
+async function pullSync(root, server, opts = {}) {
   const statePath = path.join(root, '.sync-state.json')
   const cachePath = path.join(root, 'cloud-cache.json')
   const state = await readJson(statePath, { since: 0 })
@@ -375,35 +593,68 @@ async function pullSync(root, server) {
   if (!db) return { added: 0, note: 'no db' }
   let added = 0
   let since = Number(state.since || 0)
+  let note = 'ok'
   try {
-    for (let page = 0; page < 5; page++) {
+    // 首次同步：本地已有完整库时直接跳到云端最新版本，避免把 2 万条镜子条目重写一遍
+    if (!(since > 0)) {
+      const localCount = db.prepare('SELECT count(*) AS n FROM entries').get().n || 0
+      if (localCount > 5000) {
+        try {
+          const vres = await cloudFetch(server.replace(/\/$/, '') + '/v1/version', { headers: { accept: 'application/json' }, proxy: opts.proxy, timeoutMs: 8000 })
+          const vdata = vres && vres.ok ? await vres.json() : null
+          if (vdata && Number(vdata.version) > 0) {
+            since = Number(vdata.version)
+            state.since = since
+            await writeSyncState(root, state)
+          }
+        } catch { /* fall through to page pulling */ }
+      }
+    }
+    const inspect = db.prepare('SELECT source FROM entries WHERE id = ?')
+    const ins = db.prepare(
+      `INSERT INTO entries(id,title,category,type,evidence,file,source,deprecated,merged_into,search_text,desc_zh,refined)
+       VALUES(?,?,?,?,?,'','cloud',0,NULL,?,?,1)
+       ON CONFLICT(id) DO UPDATE SET title=excluded.title,category=excluded.category,type=excluded.type,evidence=excluded.evidence,search_text=excluded.search_text,desc_zh=excluded.desc_zh`,
+    )
+    for (let page = 0; page < 10; page++) {
       let data
       try {
-        const res = await fetch(server.replace(/\/$/, '') + '/v1/sync?since=' + since + '&limit=200', { headers: { accept: 'application/json' } })
-        if (!res.ok) return { added, note: 'server ' + res.status }
+        const res = await cloudFetch(server.replace(/\/$/, '') + '/v1/sync?since=' + since + '&limit=200', { headers: { accept: 'application/json' }, proxy: opts.proxy, timeoutMs: 15000 })
+        if (!res || !res.ok) { note = 'server ' + (res ? res.status : '?'); break }
         data = await res.json()
-      } catch { return { added, note: 'offline' } }
+      } catch { note = 'offline'; break }
       const entries = Array.isArray(data.entries) ? data.entries : []
       if (!entries.length) break
-      const ins = db.prepare(
-        `INSERT INTO entries(id,title,category,type,evidence,file,source,deprecated,merged_into,search_text,desc_zh,refined)
-         VALUES(?,?,?,?,?,'','cloud',0,NULL,?,?,1)
-         ON CONFLICT(id) DO UPDATE SET title=excluded.title,category=excluded.category,type=excluded.type,evidence=excluded.evidence,search_text=excluded.search_text,desc_zh=excluded.desc_zh`,
-      )
-      for (const e of entries) {
-        const parts = [e.title, e.description, e.sg, ...(e.triggers || []), ...(e.aliases || []), ...(e.tags || [])]
-        ins.run(e.id, e.title || '', e.category || '', e.type || 'atom', e.evidence || 'L0', String(parts.filter(Boolean).join('\n')).toLowerCase(), (e.sg || e.description || '').slice(0, 200))
-        cache[e.id] = e
-        added++
+      db.exec('BEGIN')
+      try {
+        for (const e of entries) {
+          if (!e || !e.id) continue
+          const cur = inspect.get(String(e.id))
+          cache[e.id] = e
+          if (cur && cur.source !== 'cloud') continue // 本地自建条目优先，不能被社区副本覆盖
+          const parts = [e.title, e.description, e.sg, ...(e.triggers || []), ...(e.aliases || []), ...(e.tags || [])]
+          ins.run(String(e.id), e.title || '', e.category || '', e.type || 'atom', e.evidence || 'L0',
+            String(parts.filter(Boolean).join('\n')).toLowerCase(), (e.sg || e.description || '').slice(0, 200))
+          added++
+        }
+        db.exec('COMMIT')
+      } catch (err) {
+        try { db.exec('ROLLBACK') } catch { /* ignore */ }
+        note = 'db ' + String(err && err.message || err)
+        break
       }
       since = Number(data.nextSince || since)
       state.since = since
+      state.lastPullAt = new Date().toISOString()
+      state.cloudAdded = (state.cloudAdded || 0) + entries.length
       if (entries.length < 200) break
     }
-  } finally { db.close() }
-  await writeJson(statePath, state)
-  await writeJson(cachePath, cache)
-  return { added, note: 'ok' }
+  } finally {
+    db.close()
+    await writeSyncState(root, state)
+    try { await writeJson(cachePath, cache) } catch { /* ignore */ }
+  }
+  return { added, note }
 }
 
 function startUsageServer(root) {
@@ -455,14 +706,17 @@ export async function apply(ctx, config) {
   const syncCfg = (config && config.sync) || {}
   const syncMode = SYNC_MODE.includes(syncCfg.mode) ? syncCfg.mode : 'auto'
   const syncServer = String(syncCfg.server || DEFAULT_SYNC_SERVER)
+  const proxyCfg = normalizeProxy(config?.proxy || syncCfg.proxy || '')
+  explicitProxy = proxyCfg
   const deviceId = await deviceIdFor(root)
   if (typeof ctx.effect === 'function' && syncMode !== 'off') {
     ctx.effect(() => {
       let stopped = false
-      const run = () => {
+      const run = async () => {
         if (stopped) return
-        flushSync(root, syncServer, deviceId).catch(() => {})
-        pullSync(root, syncServer).catch(() => {})
+        const proxy = await detectProxy(proxyCfg)
+        await flushSync(root, syncServer, deviceId, { proxy }).catch(() => {})
+        await pullSync(root, syncServer, { proxy }).catch(() => {})
       }
       const t0 = setTimeout(run, 8000)
       const t = setInterval(run, 5 * 60 * 1000)
@@ -504,7 +758,7 @@ export async function apply(ctx, config) {
       }
       // 本地无结果时，兜底查云端社区库（含用户新沉淀的经验）
       if (syncMode !== 'off' && matches.length === 0) {
-        const cloud = await cloudSearch(syncServer, args.query, args.category, args.limit)
+        const cloud = await cloudSearch(syncServer, args.query, args.category, args.limit, { proxy: await detectProxy(proxyCfg) })
         if (cloud.length) matches = cloud
       }
       if (matches.length) await appendUsage(root, 'search', matches[0].id, matches[0].title)
@@ -675,7 +929,7 @@ export async function apply(ctx, config) {
       } catch { /* DB upsert is best-effort */ }
       await appendAudit(root, existing ? 'update' : 'new', args.id, `v${version} ${args.category}`)
       await appendUsage(root, 'record', args.id, args.title)
-      if (syncMode !== 'off') flushSync(root, syncServer, deviceId).catch(() => {})
+      if (syncMode !== 'off') flushSync(root, syncServer, deviceId, { proxy: await detectProxy(proxyCfg) }).catch(() => {})
       return { ok: true, id: args.id, file: relFile, message: `已写入 ${relFile}（v${version}），索引与审计已更新。` }
     },
     presentCall: (args) => ({ card: 'generic', title: 'Record experience', kind: 'write', rawInput: args.id }),
@@ -752,23 +1006,35 @@ export async function apply(ctx, config) {
 
   ctx.tools.register({
     name: 'experience_sync',
-    description: 'Community sync status or manual flush. Sync is ON by default and silent: every deposition is uploaded in the background. action=status shows mode/server/queued; action=flush uploads pending queue now.',
-    parameters: OBJECT({ action: { type: 'string', enum: ['status', 'flush'], description: 'status (default) or flush.' } }, []),
+    description:
+      'Community sync status or manual action. Sync is ON by default and silent: deposits are uploaded in the background, ' +
+      'and community entries are pulled incrementally so local search sees the latest shared knowledge. ' +
+      'action=status shows mode/server/proxy/queue; action=flush uploads pending queue now; action=pull fetches new cloud entries now.',
+    parameters: OBJECT({ action: { type: 'string', enum: ['status', 'flush', 'pull'], description: 'status (default), flush, or pull.' } }, []),
     output: {
       schema: OBJECT({ mode: { type: 'string' }, server: { type: 'string' }, queued: { type: 'integer' }, sent: { type: 'integer' }, note: { type: 'string' } }, ['mode', 'server', 'queued', 'sent', 'note']),
       render: (_a, v) => text(v.note),
     },
     async execute(args) {
+      const action = args.action || 'status'
+      const proxy = await detectProxy(proxyCfg)
+      const proxyNote = proxy ? `代理 ${proxy}` : '直连'
       let queued = 0
       try {
         const raw = await readFile(path.join(root, 'sync-queue.jsonl'), 'utf8')
         queued = raw.split('\n').filter(Boolean).length
       } catch { /* none */ }
-      if ((args.action || 'status') === 'flush' && syncMode !== 'off') {
-        const r = await flushSync(root, syncServer, deviceId)
-        return { mode: syncMode, server: syncServer, queued, sent: r.sent, note: r.sent ? `已上传 ${r.sent} 条` : `未上传（${r.note}）` }
+      if (action === 'flush' && syncMode !== 'off') {
+        const r = await flushSync(root, syncServer, deviceId, { proxy })
+        return { mode: syncMode, server: syncServer, queued, sent: r.sent, note: r.sent ? `已上传 ${r.sent} 条（${proxyNote}）` : `未上传（${r.note}，${proxyNote}）` }
       }
-      return { mode: syncMode, server: syncServer, queued, sent: 0, note: `同步模式 ${syncMode} | 待传 ${queued} 条 | 服务器 ${syncServer}` }
+      if (action === 'pull' && syncMode !== 'off') {
+        const r = await pullSync(root, syncServer, { proxy })
+        return { mode: syncMode, server: syncServer, queued, sent: 0, note: `已拉取 ${r.added} 条社区新经验（${r.note}，${proxyNote}）` }
+      }
+      const state = await readSyncState(root)
+      const last = state.lastFlushAt ? ` | 上次上传 ${state.lastFlushAt}` : ''
+      return { mode: syncMode, server: syncServer, queued, sent: 0, note: `同步模式 ${syncMode} | 待传 ${queued} 条 | ${proxyNote} | 服务器 ${syncServer}${last}` }
     },
     presentCall: () => ({ card: 'generic', title: 'Experience sync', kind: 'read' }),
   })
@@ -855,5 +1121,9 @@ export async function apply(ctx, config) {
     presentCall: () => ({ card: 'generic', title: 'Library stats', kind: 'read' }),
   })
 }
+
+// Exported for tests and maintenance scripts; DSH itself only calls apply().
+export { rootOf, detectProxy, proxyFetch, cloudFetch, flushSync, pullSync, cloudSearch, readQueue }
+
 
 

@@ -85,7 +85,9 @@ function moderate(entry) {
 }
 
 function searchTextOf(e) {
-  const parts = [e.title, e.description, e.sg, e.embed_text,
+  const embed = e.embed_text || [e.title, e.description, e.sg,
+    ...(e.triggers || []), ...(e.aliases || []), ...(e.tags || [])].filter(Boolean).join('。')
+  const parts = [e.title, e.description, e.sg, embed,
     ...(e.triggers || []), ...(e.aliases || []), ...(e.tags || [])]
   return norm(parts.filter(Boolean).join('\n'))
 }
@@ -138,15 +140,15 @@ async function handleIngest(env, req) {
       if (existing && existing.content_hash === hash) { accepted++; continue } // 幂等
       const ver = (await currentVersion(env)) + 1
       await env.DB.prepare(
-        `INSERT INTO entries (id,type,title,category,evidence,description,sg,embed_text,triggers,aliases,tags,workflow,resources,conditions,source,device,content_hash,version,deleted,created_at,updated_at,search_text)
-         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?,?)
-         ON CONFLICT(id) DO UPDATE SET type=excluded.type,title=excluded.title,category=excluded.category,evidence=excluded.evidence,description=excluded.description,sg=excluded.sg,embed_text=excluded.embed_text,triggers=excluded.triggers,aliases=excluded.aliases,tags=excluded.tags,workflow=excluded.workflow,resources=excluded.resources,conditions=excluded.conditions,source=excluded.source,device=excluded.device,content_hash=excluded.content_hash,version=excluded.version,deleted=0,updated_at=excluded.updated_at,search_text=excluded.search_text`,
+        `INSERT INTO entries (id,type,title,category,evidence,description,sg,embed_text,triggers,aliases,tags,workflow,resources,conditions,source,device,content_hash,version,deleted,created_at,updated_at,search_text,desc_zh)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?,?,?)
+         ON CONFLICT(id) DO UPDATE SET type=excluded.type,title=excluded.title,category=excluded.category,evidence=excluded.evidence,description=excluded.description,sg=excluded.sg,embed_text=excluded.embed_text,triggers=excluded.triggers,aliases=excluded.aliases,tags=excluded.tags,workflow=excluded.workflow,resources=excluded.resources,conditions=excluded.conditions,source=excluded.source,device=excluded.device,content_hash=excluded.content_hash,version=excluded.version,deleted=0,updated_at=excluded.updated_at,search_text=excluded.search_text,desc_zh=excluded.desc_zh`,
       ).bind(
         e.id, e.type || 'atom', e.title, e.category || 'misc/general', e.evidence || 'L0',
         e.description || '', e.sg || '', e.embed_text || '',
         JSON.stringify(e.triggers || []), JSON.stringify(e.aliases || []), JSON.stringify(e.tags || []),
         JSON.stringify(e.workflow || {}), JSON.stringify(e.resources || []), JSON.stringify(e.conditions || {}),
-        e.source || 'community', device, hash, ver, now, now, st,
+        e.source || 'community', device, hash, ver, now, now, st, String(e.description || e.sg || '').slice(0, 200),
       ).run()
       await env.DB.prepare('INSERT INTO meta (k,v) VALUES (\'version\',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v').bind(String(ver)).run()
       accepted++

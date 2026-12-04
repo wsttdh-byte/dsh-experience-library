@@ -26,6 +26,5 @@ CREATE TABLE IF NOT EXISTS entries (
 );
 CREATE INDEX IF NOT EXISTS idx_entries_category ON entries(category);
 CREATE INDEX IF NOT EXISTS idx_entries_version ON entries(version);
-CREATE INDEX IF NOT EXISTS idx_entries_hash ON entries(content_hash);
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
 INSERT OR IGNORE INTO meta (k, v) VALUES ('version', '0');
