@@ -12,6 +12,21 @@
 
 Installing one skill only teaches the agent one thing, and context is limited. This library instead stores *thousands of procedures* in a searchable local database, so the agent can recall the right procedure on demand — including procedures someone else solved yesterday.
 
+## One plugin = 19,911 skills, on demand
+
+Install once and the agent has **every procedure in the library available** — no per-skill installation, no context bloat, no "which skill do I need today" decision.
+
+It does **not** paste 19,911 entries into the prompt (that would be impossible). Instead it keeps them in a local SQLite index and pulls in **only the few relevant ones when a task matches** — then records the new lesson back into the library.
+
+| | Installing skills one by one | Installing this plugin |
+|---|---|---|
+| Skills available | 1 per install | **19,911** (+ live additions) |
+| Context cost | every installed skill sits in the prompt | **≈0 until a search hits** |
+| Updates | manual, per skill | **silent community sync** |
+| Learning | you teach it | it deposits what it learns, for everyone |
+
+So "install one plugin, get tens of thousands of skills" is accurate at the *availability* level: they are all on call, not all in context. Every task automatically gets the best-matching procedures — that is the default behavior, no extra step.
+
 ## What is inside
 
 | Type | Meaning |
