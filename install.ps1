@@ -50,13 +50,17 @@ Write-Host "数据目录: $DataDir"
 # 1. 数据分片
 $base = "https://github.com/$Repo/releases/download/$DataVersion"
 $parts = @()
-for ($i = 0; $i -le 7; $i++) {
+for ($i = 0; $i -lt 64; $i++) {
   $name = "experience-data.zip.part{0:D2}" -f $i
   $out = Join-Path $tmp $name
   Write-Host "[1/5] 下载数据分片 $name ..."
-  Get-File "$base/$name" $out $p
+  try { Get-File "$base/$name" $out $p } catch { Write-Host "  第 $i 片不存在，按已下载的 $($parts.Count) 片处理"; break }
+  if (-not (Test-Path $out)) { break }
+  if ((Get-Item $out).Length -eq 0) { break }
   $parts += $out
 }
+if ($parts.Count -eq 0) { throw '没有下载到任何数据分片，请检查 Release 资产或网络' }
+Write-Host "[1/5] 共 $($parts.Count) 个分片"
 
 # 2. 合并 + 解压
 $zip = Join-Path $tmp "experience-data.zip"
