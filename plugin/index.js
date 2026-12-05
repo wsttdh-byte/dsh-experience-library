@@ -28,7 +28,14 @@ export const inject = ['tools']
 const DEFAULT_LIBRARY = ''
 const DEFAULT_SYNC_SERVER = 'https://dsh-experience-hub.wsttdh.workers.dev'
 // 向量模型默认下载地址（Release 资产）；失败则降级为关键词检索
-const DEFAULT_MODEL_URL = 'https://github.com/wsttdh-byte/dsh-experience-library/releases/download/v2.3.4/bge-small-zh-onnx.zip'
+// 向量模型（BGE-small-zh，ONNX 量化，约 15MB）的下载地址，按顺序尝试：前一个 404 就换下一个。
+// 模型是二进制资产，不进 git；它随 Release 资产分发，插件首次需要时自动下载。
+const MODEL_URLS = [
+  'https://github.com/wsttdh-byte/dsh-experience-library/releases/download/v2.3.4/bge-small-zh-onnx.zip',
+  'https://github.com/wsttdh-byte/dsh-experience-library/releases/download/v2.5.1/bge-small-zh-onnx.zip',
+  'https://github.com/wsttdh-byte/dsh-experience-library/releases/download/v2.4.1/bge-small-zh-onnx.zip',
+]
+const DEFAULT_MODEL_URL = MODEL_URLS[0]
 const SYNC_MODE = ['auto', 'off']
 
 // ---------- 版本自检 / 一键升级 ----------
@@ -1054,13 +1061,24 @@ async function ensureModelDownloaded(modelDir, cfg) {
   const onnx = path.join(modelDir, 'onnx', 'model_quantized.onnx')
   const tok = path.join(modelDir, 'tokenizer.json')
   if (existsSync(onnx) && existsSync(tok)) return true
-  const url = String((cfg && cfg.modelUrl) || DEFAULT_MODEL_URL)
-  if (!url) return false
+  const candidates = cfg && cfg.modelUrl ? [String(cfg.modelUrl)] : [...MODEL_URLS]
+  if (!candidates.length) return false
   embedState.status = 'downloading'
+  let buf = null
+  let lastErr = ''
+  for (const url of candidates) {
+    try {
+      const res = await cloudFetch(url, { proxy: cfg && cfg.proxy, timeoutMs: 600000 })
+      if (!res || !res.ok) { lastErr = 'model download ' + (res ? res.status : 'failed'); continue }
+      const got = Buffer.from(await res.arrayBuffer())
+      if (got.length > 1024) { buf = got; break }
+      lastErr = 'model archive too small (' + got.length + 'B)'
+    } catch (e) {
+      lastErr = String((e && e.message) || e)
+    }
+  }
+  if (!buf) { embedState.error = String(lastErr).slice(0, 200); return false }
   try {
-    const res = await cloudFetch(url, { proxy: cfg && cfg.proxy, timeoutMs: 600000 })
-    if (!res || !res.ok) throw new Error('model download ' + (res ? res.status : 'failed'))
-    const buf = Buffer.from(await res.arrayBuffer())
     const parent = path.dirname(modelDir)
     await mkdir(parent, { recursive: true })
     const zipPath = path.join(parent, 'model-download.zip')
