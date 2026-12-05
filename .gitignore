@@ -13,3 +13,6 @@ sync-queue.jsonl
 .sync-state.json
 cloud-cache.json
 parts/
+
+__pycache__/
+*.pyc
