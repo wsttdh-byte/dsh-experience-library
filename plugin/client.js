@@ -32,6 +32,19 @@ window.__ModuleLoader__.load({
 
     const ICON = { search: '🔍', get: '📖', record: '✏️' }
 
+    function ago(iso) {
+      if (!iso) return '还没同步过'
+      const t = Date.parse(iso)
+      if (!t) return '还没同步过'
+      const sec = Math.max(0, Math.round((Date.now() - t) / 1000))
+      if (sec < 90) return '刚刚'
+      const min = Math.round(sec / 60)
+      if (min < 60) return min + ' 分钟前'
+      const hr = Math.round(min / 60)
+      if (hr < 24) return hr + ' 小时前'
+      return Math.round(hr / 24) + ' 天前'
+    }
+
     function useJson(url, interval) {
       const [data, setData] = React.useState(null)
       React.useEffect(() => {
@@ -150,6 +163,60 @@ window.__ModuleLoader__.load({
         ]),
         h('div', { key: 'r4', style: { ...S.row, fontSize: 10.5, opacity: 0.75 } }, '近 7 天使用（绿=当天有沉淀）'),
         h(Trend, { key: 'tr', days: s && s.days }),
+        h('div', { key: 'r5', style: { ...S.row, fontSize: 10.5, opacity: 0.75, marginTop: 2 } }, [
+          '上次同步 ' + ago(s && s.sync && s.sync.lastPullAt) + ' · 云端新增 ' + (((s && s.sync) || {}).cloudAdded || 0) + ' 条',
+          (s && s.version) ? h('span', { key: 'v', style: { marginLeft: 'auto', opacity: 0.9 } }, 'v' + s.version) : null,
+        ]),
+      ])
+    }
+
+    // 有新版本才出现；点「升级」→ 二次确认 → POST /upgrade（装完提示重启）
+    function UpdateCard() {
+      const [info, setInfo] = React.useState(null)
+      const [busy, setBusy] = React.useState(false)
+      const [result, setResult] = React.useState(null)
+      React.useEffect(() => {
+        let alive = true
+        fetch(`${BASE}/update`).then((r) => r.json()).then((d) => { if (alive) setInfo(d) }).catch(() => {})
+        return () => { alive = false }
+      }, [])
+      if (!info || !info.behind) return null
+      const start = () => {
+        if (busy) return
+        const yes = window.confirm(
+          `升级到 v${info.latest}？\n\n` +
+          '会下载新版本并安装到当前 DSH 配置。\n' +
+          '装完需要重启 DSH 才会生效；你的经验库数据和需求板不会被改动。',
+        )
+        if (!yes) return
+        setBusy(true)
+        setResult(null)
+        fetch(`${BASE}/upgrade`, { method: 'POST' })
+          .then((r) => r.json())
+          .then((d) => { setResult(d); setBusy(false) })
+          .catch((e) => { setResult({ ok: false, error: String(e) }); setBusy(false) })
+      }
+      return h('div', { style: { ...S.card, borderColor: C.brand } }, [
+        h('div', { key: 'h', style: { ...S.row, justifyContent: 'space-between' } }, [
+          h('span', { key: 't', style: { ...S.title, color: C.brand } }, `有新版本 v${info.latest}`),
+          h('button', {
+            key: 'b',
+            type: 'button',
+            onClick: start,
+            disabled: busy,
+            style: {
+              height: 24, padding: '0 10px', borderRadius: 6,
+              border: '1px solid ' + C.brand, background: busy ? C.layer2 : C.brand,
+              color: busy ? C.muted : '#fff', fontSize: 11.5, cursor: busy ? 'default' : 'pointer',
+            },
+          }, busy ? '升级中…' : '升级'),
+        ]),
+        result
+          ? h('div', { key: 'r', style: { fontSize: 11, marginTop: 4, lineHeight: 1.6, color: result.ok ? C.success : C.error } },
+            result.ok
+              ? `已装好 v${result.version}，重启 DSH 后生效。`
+              : `没成功：${result.error || '未知原因'}`)
+          : null,
       ])
     }
 
@@ -265,6 +332,7 @@ window.__ModuleLoader__.load({
       const [pick, setPick, detailNode] = useDetail()
       return h('div', { style: { padding: '8px 8px 18px', color: C.text } }, [
         detailNode || h('div', { key: 'gap', style: { height: 0 } }),
+        h(UpdateCard, { key: 'up' }),
         h(StatusCard, { key: 's', data: usage }),
         h(SearchCard, { key: 'q', onPick: setPick }),
         h(UsageCard, { key: 'u', data: usage, onPick: setPick }),

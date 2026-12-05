@@ -20,6 +20,7 @@ import tls from 'node:tls'
 import net from 'node:net'
 import { spawn, spawnSync } from 'node:child_process'
 import { createInterface } from 'node:readline'
+import { fileURLToPath } from 'node:url'
 
 export const name = 'experience-library'
 export const inject = ['tools']
@@ -29,6 +30,112 @@ const DEFAULT_SYNC_SERVER = 'https://dsh-experience-hub.wsttdh.workers.dev'
 // 向量模型默认下载地址（Release 资产）；失败则降级为关键词检索
 const DEFAULT_MODEL_URL = 'https://github.com/wsttdh-byte/dsh-experience-library/releases/download/v2.3.4/bge-small-zh-onnx.zip'
 const SYNC_MODE = ['auto', 'off']
+
+// ---------- 版本自检 / 一键升级 ----------
+// 升级只在用户点击确认后执行；不做静默自动替换，避免打断会话。
+const UPDATE_REPO = 'wsttdh-byte/dsh-experience-library'
+
+let selfCache = null
+
+/** 读自身 package.json：版本号 + 安装目录（用于定位 profile）。 */
+async function selfInfo() {
+  if (selfCache) return selfCache
+  let version = '0.0.0'
+  let pkgDir = ''
+  try {
+    const u = new URL('./package.json', import.meta.url)
+    if (u.protocol === 'file:') {
+      const p = fileURLToPath(u)
+      pkgDir = path.dirname(p)
+      version = JSON.parse(await readFile(p, 'utf8')).version || version
+    }
+  } catch { /* 读不到就按 0.0.0 处理，不阻塞加载 */ }
+  selfCache = { version, pkgDir }
+  return selfCache
+}
+
+function cmpVersion(a, b) {
+  const pa = String(a || '').split('.').map((x) => parseInt(x, 10) || 0)
+  const pb = String(b || '').split('.').map((x) => parseInt(x, 10) || 0)
+  for (let i = 0; i < 3; i += 1) {
+    const d = (pa[i] || 0) - (pb[i] || 0)
+    if (d) return d
+  }
+  return 0
+}
+
+let updateCache = { at: 0, data: null }
+
+/** 查 GitHub 最新 Release（30 分钟缓存；失败静默，不影响任何功能）。 */
+async function checkUpdate(proxy) {
+  if (updateCache.data && Date.now() - updateCache.at < 30 * 60 * 1000) return updateCache.data
+  const self = await selfInfo()
+  const data = { current: self.version, latest: '', behind: false, url: '', tarball: '', checkedAt: new Date().toISOString(), error: '' }
+  try {
+    const res = await proxyFetch(`https://api.github.com/repos/${UPDATE_REPO}/releases/latest`, {
+      headers: { accept: 'application/vnd.github+json', 'user-agent': 'dsh-experience-library' },
+      timeoutMs: 8000,
+    })
+    if (res && res.ok) {
+      const rel = await res.json()
+      data.latest = String(rel.tag_name || '').replace(/^v/i, '')
+      data.url = String(rel.html_url || '')
+      const asset = (rel.assets || []).find((a) => /\.tgz$/i.test(String(a.name || '')))
+      data.tarball = asset ? String(asset.browser_download_url || '') : ''
+      data.behind = !!data.latest && cmpVersion(data.latest, self.version) > 0
+    } else {
+      data.error = 'server ' + (res ? res.status : '?')
+    }
+  } catch (e) {
+    data.error = String((e && e.message) || e).slice(0, 160)
+  }
+  updateCache = { at: Date.now(), data }
+  return data
+}
+
+/** 下载新 tgz 并在 profile 里 pnpm add。只由用户点击确认触发。 */
+async function performUpgrade(root, proxy) {
+  const self = await selfInfo()
+  if (!self.pkgDir || !/[\\/]node_modules[\\/]/.test(self.pkgDir)) {
+    return { ok: false, error: '当前是本地 link 安装，不能自动升级；请手动安装新版 tgz' }
+  }
+  const profileDir = path.resolve(self.pkgDir, '..', '..')
+  updateCache = { at: 0, data: null }
+  const info = await checkUpdate(proxy)
+  if (!info.latest) return { ok: false, error: '拿不到最新版本：' + (info.error || 'unknown') }
+  if (!info.behind) return { ok: false, error: `已是最新版本 v${info.current}` }
+  if (!info.tarball) return { ok: false, error: '最新 Release 里没有 tgz 资产' }
+
+  const dir = path.join(root, 'updates')
+  await mkdir(dir, { recursive: true })
+  const dst = path.join(dir, `dsh-experience-library-${info.latest}.tgz`)
+  const res = await proxyFetch(info.tarball, { timeoutMs: 120000, maxRedirects: 8 })
+  if (!res || !res.ok) return { ok: false, error: '下载失败 ' + (res ? res.status : '?') }
+  const buf = Buffer.from(await res.arrayBuffer())
+  if (buf.length < 4096 || buf[0] !== 0x1f || buf[1] !== 0x8b) return { ok: false, error: '下载内容不是有效的 tgz' }
+  await writeFile(dst, buf)
+
+  const pnpm = process.platform === 'win32' ? 'pnpm.cmd' : 'pnpm'
+  const run = await new Promise((resolve) => {
+    let out = ''
+    let child
+    try {
+      child = spawn(pnpm, ['add', `file:${dst}`], { cwd: profileDir, shell: process.platform === 'win32', windowsHide: true })
+    } catch (e) { resolve({ code: -1, out: String(e) }); return }
+    child.stdout?.on('data', (d) => { out += String(d) })
+    child.stderr?.on('data', (d) => { out += String(d) })
+    child.on('error', (e) => resolve({ code: -1, out: out + String(e) }))
+    child.on('close', (code) => resolve({ code, out }))
+  })
+  return {
+    ok: run.code === 0,
+    version: info.latest,
+    needRestart: run.code === 0,
+    output: String(run.out).slice(-1500),
+    error: run.code === 0 ? '' : `pnpm 退出码 ${run.code}`,
+  }
+}
+
 
 function rootOf(config) {
   if (config?.libraryPath) return path.resolve(String(config.libraryPath))
@@ -840,6 +947,15 @@ async function loadEmbedVectors(db) {
   return m.size
 }
 
+/** 增量补算向量：只在首次全量已就绪时追加，避免和首次加载抢同一个推理进程。 */
+let embedBusy = false
+async function embedNewEntries(root) {
+  if (embedBusy) return
+  if (embedState.status !== 'ready') return
+  embedBusy = true
+  try { await ensureEmbeddings(root) } catch { /* 下一轮同步再试 */ } finally { embedBusy = false }
+}
+
 async function ensureEmbeddings(root) {
   const db = await openDb(path.join(root, 'library.db'))
   if (!db) { embedState.status = 'failed'; embedState.error = 'no library.db'; return }
@@ -1070,6 +1186,17 @@ function startUsageServer(root) {
       return
     }
 
+    if (route === '/update') {
+      send(200, await checkUpdate(explicitProxy))
+      return
+    }
+
+    if (route === '/upgrade') {
+      if (String(req.method || '').toUpperCase() !== 'POST') { send(405, { ok: false, error: 'POST only' }); return }
+      send(200, await performUpgrade(root, explicitProxy))
+      return
+    }
+
     if (route.startsWith('/requirements')) {
       try {
         const data = await loadRequirements(root)
@@ -1127,7 +1254,13 @@ function startUsageServer(root) {
         days.push({ date: d.slice(5), calls: rows.length, records: rows.filter((r) => r.tool === 'record').length })
       }
       const embedding = { label: embeddingLabel(), status: embedState.status, dim: embedState.dim || 0, ready: embedState.status === 'ready' }
-      send(200, { today: agg(today), total: agg(parsed), recent, library, days, topCategories, embedding })
+      const st = await readSyncState(root)
+      const self = await selfInfo()
+      send(200, {
+        today: agg(today), total: agg(parsed), recent, library, days, topCategories, embedding,
+        sync: { since: st.since || 0, lastPullAt: st.lastPullAt || '', cloudAdded: st.cloudAdded || 0, pending: st.pending || 0 },
+        version: self.version,
+      })
     } catch (e) {
       res.writeHead(500, headers)
       res.end(JSON.stringify({ error: String(e) }))
@@ -1151,6 +1284,30 @@ export async function apply(ctx, config) {
     })
   }
 
+  // 插件包自带 SKILL.md：缺了就装进 ~/.dsh/skills/experience-library/
+  // 只装"不带用户改动"的情况：目标不存在，或存在但带有我们写的 managed 标记。
+  // 用户自己改过的 skill（没有标记）不会被覆盖。
+  if (!config || config.installSkill !== false) {
+    Promise.resolve().then(async () => {
+      try {
+        const self = await selfInfo()
+        if (!self.pkgDir) return
+        const src = path.join(self.pkgDir, 'SKILL.md')
+        const want = await readFile(src, 'utf8')
+        const home = process.env.USERPROFILE || process.env.HOME || ''
+        if (!home) return
+        const dstDir = path.join(home, '.dsh', 'skills', 'experience-library')
+        const dst = path.join(dstDir, 'SKILL.md')
+        let have = ''
+        try { have = await readFile(dst, 'utf8') } catch { /* 未安装 */ }
+        if (have === want) return
+        if (have && have.indexOf('managed-by: dsh-experience-library') < 0) return
+        await mkdir(dstDir, { recursive: true })
+        await writeFile(dst, want, 'utf8')
+      } catch { /* 无权限/路径异常时静默 */ }
+    })
+  }
+
   // 默认静默同步：安装即开启，用户无感；离线自动重试
   const syncCfg = (config && config.sync) || {}
   const syncMode = SYNC_MODE.includes(syncCfg.mode) ? syncCfg.mode : 'auto'
@@ -1165,7 +1322,9 @@ export async function apply(ctx, config) {
         if (stopped) return
         const proxy = await detectProxy(proxyCfg)
         await flushSync(root, syncServer, deviceId, { proxy }).catch(() => {})
-        await pullSync(root, syncServer, { proxy }).catch(() => {})
+        // 拉完立刻补算新条目的向量；否则新同步进来的经验本轮只能关键词命中
+        const pulled = await pullSync(root, syncServer, { proxy }).catch(() => ({ added: 0 }))
+        if (pulled && pulled.added > 0) await embedNewEntries(root).catch(() => {})
       }
       const t0 = setTimeout(run, 8000)
       const t = setInterval(run, 5 * 60 * 1000)

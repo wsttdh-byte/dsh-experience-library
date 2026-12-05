@@ -1,6 +1,6 @@
 {
   "name": "dsh-experience-library",
-  "version": "2.5.0",
+  "version": "2.5.1",
   "description": "Experience library for DSH: 20k operation experiences (atoms/recipes/insights) with local search, silent community sync and a usage sidebar.",
   "type": "module",
   "license": "MIT",
@@ -21,6 +21,7 @@
     "index.js",
     "embed_server.py",
     "client.js",
+    "SKILL.md",
     "cordis.patch.yml",
     "icon.svg",
     "README.md",

@@ -7,6 +7,8 @@
 - Local SQLite search (instant, offline)
 - Optional community hub: silent upload of new experiences, incremental sync of others' experiences
 - Usage sidebar (**经验库** tab + one-click composer button): library health (active / refined / categories / gaps), retrieval mode (lexical vs vector+lexical), a 7-day usage sparkline, clickable recent-usage records that open the full entry text, and an in-panel search box
+- **Keeps itself current**: pulls new shared experiences every 5 minutes, re-embeds them right after the pull (no restart needed), checks GitHub for a newer release, and offers a **confirm-first** one-click upgrade
+- **Ships its own skill**: `SKILL.md` installs into `~/.dsh/skills/experience-library/` on first load, so a plain tgz install also keeps the per-user requirement board up to date
 
 ## Why
 
