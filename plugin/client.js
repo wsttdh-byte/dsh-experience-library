@@ -98,9 +98,36 @@ window.__ModuleLoader__.load({
       ])
     }
 
+    function SidePanel() {
+      return h('div', { style: { padding: '6px 6px 16px' } }, [
+        h(UsageCard, { key: 'u' }),
+        h(RequirementsCard, { key: 'r' }),
+      ])
+    }
+
+    const BookIcon = (props) => h('svg', { width: (props && props.size) || 16, height: (props && props.size) || 16, viewBox: '0 0 24 24', fill: 'none', 'aria-hidden': true },
+      h('path', { d: 'M4 5.5A2.5 2.5 0 0 1 6.5 3H20v16.5H6.5A2.5 2.5 0 0 0 4 22V5.5Z', stroke: 'currentColor', strokeWidth: 1.6 }),
+      h('path', { d: 'M4 18.5A2.5 2.5 0 0 1 6.5 16H20', stroke: 'currentColor', strokeWidth: 1.6 }))
+
     return {
-      inject: ['slots'],
+      inject: ['slots', 'sidebarRightTabs', 'sidebarRight'],
       apply(ctx) {
+        ctx.effect(() => ctx.sidebarRightTabs.register({
+          id: 'dsh-experience-library',
+          kind: 'experience-library',
+          priority: 'extension',
+          title: () => '经验库',
+          guide: [{
+            id: 'main', order: 41,
+            title: () => '经验库面板',
+            description: () => '有效经验/沉淀统计、最近使用记录、需求板',
+            icon: BookIcon,
+          }],
+        }), 'experience-library: right-sidebar tab type')
+        ctx.effect(() => ctx.slots.inject('sidebar.right.pane.tab', () => ctx.slots.register({
+          name: 'sidebar.right.pane.tab',
+          key: 'dsh-experience-library',
+        }, SidePanel)), 'experience-library: right-sidebar body')
         ctx.slots.inject('conversation.composer.dock', () => ctx.slots.register({
           name: 'conversation.composer.dock',
           id: 'experience-usage',
