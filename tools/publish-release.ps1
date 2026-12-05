@@ -1,5 +1,10 @@
 # 创建 v2.5.0 Release 并上传资产（用 Windows 凭据里的 GitHub token，直连、不走死代理）
 $ErrorActionPreference = 'Stop'
+# 代理探测：7890 在监听就走系统代理，否则直连。
+# 不要硬编码 -NoProxy：代理没开时直连可能被 DNS 污染/阻断，反而全线失败。
+$ProxyUp = [bool](Test-NetConnection -ComputerName 127.0.0.1 -Port 7890 -InformationLevel Quiet -WarningAction SilentlyContinue)
+$NoProxy = -not $ProxyUp
+Write-Host ("[0/4] 代理 7890: " + $(if ($ProxyUp) { '在监听 → 走系统代理' } else { '未监听 → 直连' }))
 $Repo = 'wsttdh-byte/dsh-experience-library'
 $Tag = 'v2.5.0'
 
@@ -50,7 +55,7 @@ dsh plugin --profile desktop add dsh-experience-library-2.5.0.tgz
   draft = $false
   prerelease = $false
 }
-$rel = Invoke-RestMethod -Method Post -Uri "https://api.github.com/repos/$Repo/releases" -Headers $auth -Body ($body | ConvertTo-Json -Depth 5) -ContentType 'application/json' -NoProxy
+$rel = Invoke-RestMethod -Method Post -Uri "https://api.github.com/repos/$Repo/releases" -Headers $auth -Body ($body | ConvertTo-Json -Depth 5) -ContentType 'application/json' -NoProxy:($NoProxy)
 Write-Host "[3/4] Release 已建：$($rel.html_url)  id=$($rel.id)"
 
 # 4) 上传资产
@@ -66,7 +71,7 @@ foreach ($a in $assets) {
   $size = (Get-Item $p).Length
   Write-Host ("[4/4] 上传 {0} ({1:N1} MB) ..." -f $a.name, ($size / 1MB))
   $uri = "https://uploads.github.com/repos/$Repo/releases/$($rel.id)/assets?name=$($a.name)"
-  $up = Invoke-RestMethod -Method Post -Uri $uri -Headers $auth -ContentType 'application/octet-stream' -InFile $p -TimeoutSec 600 -NoProxy
+  $up = Invoke-RestMethod -Method Post -Uri $uri -Headers $auth -ContentType 'application/octet-stream' -InFile $p -TimeoutSec 600 -NoProxy:($NoProxy)
   Write-Host ("      已上传 {0:N0} B  state={1}" -f $up.size, $up.state)
 }
 
