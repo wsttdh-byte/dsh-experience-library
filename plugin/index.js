@@ -1942,13 +1942,29 @@ export async function apply(ctx, config) {
       const host = (data.domains || []).find((d) => d.id === it.domain)
       const real = (host?.items || []).find((x) => x.id === args.id)
       if (!real) return { ok: false, id: args.id, message: `未找到需求 ${args.id}` }
+      // 改之前先留底，状态/优先级/固定标记的变化也要写进 history，
+      // 否则"什么时候被取消的、为什么"就永久丢失了。
+      const before = { status: real.status, priority: real.priority, fixed: real.fixed }
       if (args.status) real.status = String(args.status)
       if (args.priority) real.priority = String(args.priority)
       if (typeof args.fixed === 'boolean') real.fixed = args.fixed
+      real.history = real.history || []
       if (args.text) {
-        real.history = real.history || []
         real.history.push({ version: real.history.length + 1, text: String(args.text), at: new Date().toISOString(), note: String(args.note || '更新') })
         real.text = String(args.text)
+      } else {
+        const changed = []
+        if (args.status && real.status !== before.status) changed.push(`status: ${before.status || '空'} → ${real.status}`)
+        if (args.priority && real.priority !== before.priority) changed.push(`priority: ${before.priority || '空'} → ${real.priority}`)
+        if (typeof args.fixed === 'boolean' && !!real.fixed !== !!before.fixed) changed.push(`fixed: ${!!before.fixed} → ${!!real.fixed}`)
+        if (changed.length) {
+          real.history.push({
+            version: real.history.length + 1,
+            text: String(real.text || real.original || ''),
+            at: new Date().toISOString(),
+            note: [String(args.note || '状态变更'), changed.join('; ')].join(' | '),
+          })
+        }
       }
       await saveRequirements(root, data)
       return { ok: true, id: args.id, message: `已更新需求 ${args.id}${args.status ? ' → ' + args.status : ''}` }
