@@ -27,7 +27,7 @@ export const inject = ['tools']
 const DEFAULT_LIBRARY = ''
 const DEFAULT_SYNC_SERVER = 'https://dsh-experience-hub.wsttdh.workers.dev'
 // 向量模型默认下载地址（Release 资产）；失败则降级为关键词检索
-const DEFAULT_MODEL_URL = 'https://github.com/wsttdh-byte/dsh-experience-library/releases/download/v2.3.3/bge-small-zh-onnx.zip'
+const DEFAULT_MODEL_URL = 'https://github.com/wsttdh-byte/dsh-experience-library/releases/download/v2.3.4/bge-small-zh-onnx.zip'
 const SYNC_MODE = ['auto', 'off']
 
 function rootOf(config) {
@@ -340,7 +340,22 @@ async function proxyFetch(url, opts = {}) {
   const proxy = await detectProxy(opts.proxy)
   // 代理 CONNECT 只支持 https；http 目标（本地/内网）直连即可
   if (!proxy || /^http:\/\//i.test(String(url))) return fetchWithTimeout(url, opts)
-  return requestViaProxy(proxy, url, opts)
+  // GitHub Release 资产会 302 到 objects.githubusercontent.com，需要手动跟随
+  let current = String(url)
+  let method = opts.method || 'GET'
+  let body = opts.body
+  const maxRedirects = Number.isFinite(opts.maxRedirects) ? opts.maxRedirects : 5
+  for (let i = 0; i <= maxRedirects; i++) {
+    const res = await requestViaProxy(proxy, current, { ...opts, method, body })
+    const loc = res && res.headers && res.headers.location
+    if (res && [301, 302, 303, 307, 308].includes(res.status) && loc) {
+      current = new URL(loc, current).toString()
+      if (res.status === 303) { method = 'GET'; body = undefined }
+      continue
+    }
+    return res
+  }
+  throw new Error('too many redirects')
 }
 
 /** Cloud call with 3 tries and light backoff; returns null instead of throwing. */
