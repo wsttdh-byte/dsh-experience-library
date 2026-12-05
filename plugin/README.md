@@ -6,7 +6,7 @@
 - Each entry: one-line summary, steps, pitfalls, verification
 - Local SQLite search (instant, offline)
 - Optional community hub: silent upload of new experiences, incremental sync of others' experiences
-- Usage sidebar: see how many experiences each session used and how many were contributed
+- Usage sidebar (**经验库** tab + one-click composer button): library health (active / refined / categories / gaps), retrieval mode (lexical vs vector+lexical), a 7-day usage sparkline, clickable recent-usage records that open the full entry text, and an in-panel search box
 
 ## Why
 

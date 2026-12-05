@@ -1021,8 +1021,56 @@ function embeddingLabel() {
 function startUsageServer(root) {
   const server = http.createServer(async (req, res) => {
     const headers = { 'content-type': 'application/json; charset=utf-8', 'access-control-allow-origin': '*', 'cache-control': 'no-store' }
-    const url = String(req.url || '')
-    if (url.startsWith('/requirements')) {
+    const u = new URL(String(req.url || '/'), 'http://127.0.0.1')
+    const route = u.pathname
+    const send = (code, obj) => { res.writeHead(code, headers); res.end(JSON.stringify(obj)) }
+
+    // 面板是只读浏览：不写 usage.jsonl，避免把"人看过的"混进"模型用过的"统计
+    if (route === '/entry') {
+      const id = String(u.searchParams.get('id') || '')
+      if (!id) { send(400, { found: false }); return }
+      const index = await loadIndex(root)
+      const e = (index.entries || []).find((x) => x.id === id)
+      if (e) {
+        let content = ''
+        try { content = await readFile(path.join(root, e.file), 'utf8') } catch { /* unreadable */ }
+        send(200, { found: true, id, title: e.title || '', category: e.category || '', evidence: e.evidence || '', content: content.slice(0, 6000) })
+        return
+      }
+      const cache = await readJson(path.join(root, 'cloud-cache.json'), {})
+      const c = cache[id]
+      if (!c) { send(404, { found: false, id }); return }
+      send(200, { found: true, id, title: c.title || id, category: c.cat || '', evidence: '', content: String(c.sg || c.description || ''), cloud: true })
+      return
+    }
+
+    if (route === '/search') {
+      const q = String(u.searchParams.get('q') || '').trim()
+      const limit = Math.max(1, Math.min(Number(u.searchParams.get('limit') || 6) || 6, 20))
+      if (!q) { send(200, { matches: [] }); return }
+      const db = await openDb(path.join(root, 'library.db'))
+      let matches = []
+      if (db) {
+        const synonyms = await loadSynonyms(root)
+        try { matches = searchSqlite(db, q, limit, undefined, synonyms) } finally { db.close() }
+      } else {
+        const index = await loadIndex(root)
+        const si = await readJson(path.join(root, 'search-index.json'), { posting: {} })
+        matches = search(index, si, q, limit)
+      }
+      if (embedState.status === 'ready') {
+        try { matches = await fuseHybrid(root, q, limit, undefined, matches) } catch { /* 保持关键词结果 */ }
+      }
+      send(200, {
+        matches: (matches || []).map((m) => ({
+          id: m.id, title: m.title || '', category: m.category || '',
+          evidence: m.evidence || '', score: m.score || 0, snippet: m.snippet || '',
+        })),
+      })
+      return
+    }
+
+    if (route.startsWith('/requirements')) {
       try {
         const data = await loadRequirements(root)
         const domains = (data.domains || []).map((d) => ({
@@ -1041,7 +1089,7 @@ function startUsageServer(root) {
       }
       return
     }
-    if (!url.startsWith('/usage')) { res.writeHead(404, headers); res.end('{}'); return }
+    if (!route.startsWith('/usage')) { send(404, {}); return }
     try {
       const p = path.join(root, 'usage.jsonl')
       let lines = []
@@ -1059,19 +1107,27 @@ function startUsageServer(root) {
       const today = parsed.filter((r) => String(r.time || '').slice(0, 10) === day)
       const recent = parsed.slice(-8).reverse().map((r) => ({ id: r.id || '', title: r.title || '', time: r.time || '', tool: r.tool || '' }))
       let library = { active: 0, refined: 0, categories: 0, gaps: 0 }
+      let topCategories = []
       try {
         const db = await openDb(path.join(root, 'library.db'))
         if (db) {
           library.active = db.prepare('SELECT count(*) AS n FROM entries WHERE deprecated = 0').get().n || 0
           library.refined = db.prepare('SELECT count(*) AS n FROM entries WHERE deprecated = 0 AND refined = 1').get().n || 0
           library.categories = db.prepare('SELECT count(DISTINCT category) AS n FROM entries WHERE deprecated = 0').get().n || 0
+          topCategories = db.prepare('SELECT category AS name, count(*) AS n FROM entries WHERE deprecated = 0 GROUP BY category ORDER BY n DESC LIMIT 5').all()
           db.close()
         }
         const gaps = await readJson(path.join(root, 'gaps.json'), { gaps: {} })
         library.gaps = Object.keys(gaps.gaps || {}).length
       } catch { /* best effort */ }
-      res.writeHead(200, headers)
-      res.end(JSON.stringify({ today: agg(today), total: agg(parsed), recent, library }))
+      const days = []
+      for (let i = 6; i >= 0; i -= 1) {
+        const d = new Date(Date.now() - i * 86400000).toISOString().slice(0, 10)
+        const rows = parsed.filter((r) => String(r.time || '').slice(0, 10) === d)
+        days.push({ date: d.slice(5), calls: rows.length, records: rows.filter((r) => r.tool === 'record').length })
+      }
+      const embedding = { label: embeddingLabel(), status: embedState.status, dim: embedState.dim || 0, ready: embedState.status === 'ready' }
+      send(200, { today: agg(today), total: agg(parsed), recent, library, days, topCategories, embedding })
     } catch (e) {
       res.writeHead(500, headers)
       res.end(JSON.stringify({ error: String(e) }))
