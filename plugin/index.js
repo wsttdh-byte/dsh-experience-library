@@ -94,22 +94,27 @@ async function checkUpdate(proxy, opts = {}) {
     data.error = String((e && e.message) || e).slice(0, 160)
   }
 
-  // 2) API 失败（常见是未登录 403 限流：60 次/小时）时走 releases/latest 的 302 跳转。
-  //    跳转不消耗 API 配额，资产地址按约定拼出来，足够用来升级。
+  // 2) API 失败（常见是未登录 403 限流：60 次/小时）时改读 releases.atom 订阅源。
+  //    它是普通静态文件，不消耗 API 配额，也没有跳转；资产地址按约定拼出来即可升级。
   if (!data.latest) {
     try {
-      const res = await proxyFetch(`https://github.com/${UPDATE_REPO}/releases/latest`, { timeoutMs: 8000, maxRedirects: 0 })
-      let loc = ''
-      if (res && res.headers && res.headers.location) loc = String(res.headers.location)
-      else if (res && res.url) loc = String(res.url)
-      const m = /\/tag\/v?([0-9][0-9.]*)/.exec(loc)
-      if (m) {
-        data.latest = m[1]
-        data.url = `https://github.com/${UPDATE_REPO}/releases/tag/v${m[1]}`
-        data.tarball = `https://github.com/${UPDATE_REPO}/releases/download/v${m[1]}/dsh-experience-library-${m[1]}.tgz`
-        data.behind = cmpVersion(data.latest, self.version) > 0
-        data.source = 'redirect'
-        data.error = ''
+      const res = await proxyFetch(`https://github.com/${UPDATE_REPO}/releases.atom`, {
+        headers: { accept: 'application/atom+xml, application/xml, text/xml, */*' },
+        timeoutMs: 8000,
+      })
+      if (res && res.ok) {
+        const xml = await res.text()
+        const m = /\/releases\/tag\/v?([0-9][0-9.]*)/.exec(String(xml))
+        if (m) {
+          data.latest = m[1]
+          data.url = `https://github.com/${UPDATE_REPO}/releases/tag/v${m[1]}`
+          data.tarball = `https://github.com/${UPDATE_REPO}/releases/download/v${m[1]}/dsh-experience-library-${m[1]}.tgz`
+          data.behind = cmpVersion(data.latest, self.version) > 0
+          data.source = 'atom'
+          data.error = ''
+        }
+      } else if (!data.error) {
+        data.error = 'atom ' + (res ? res.status : '?')
       }
     } catch (e) {
       if (!data.error) data.error = String((e && e.message) || e).slice(0, 120)
