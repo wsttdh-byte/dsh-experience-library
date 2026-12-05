@@ -1747,7 +1747,13 @@ export async function apply(ctx, config) {
       }
       for (const e of index.entries || []) {
         if (e.type !== 'recipe') continue
-        for (const s of e.steps || []) if (!ids.includes(s)) issues.push(`引用缺失: ${e.id} -> ${s}`)
+        let prose = 0
+        for (const s of e.steps || []) {
+          // 只有长得像 id 的才当引用检查；早期条目把步骤写成中文句子，不算断链
+          if (!/^[a-z0-9][a-z0-9-]*$/.test(String(s))) { prose += 1; continue }
+          if (!ids.includes(s)) issues.push(`引用缺失: ${e.id} -> ${s}`)
+        }
+        if (prose) issues.push(`步骤非 atom 引用: ${e.id}（${prose} 条是文本，建议拆成 atom 或移入正文）`)
       }
       return { ok: issues.length === 0, issues }
     },

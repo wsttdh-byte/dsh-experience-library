@@ -5,7 +5,7 @@
 #   pwsh -File tools/publish-release.ps1 -Notes "..." -ModelZip $false   # 不带向量模型
 param(
   [string]$Notes = '',
-  [bool]$ModelZip = $true
+  [string]$ModelZip = "1"
 )
 
 $ErrorActionPreference = 'Stop'
@@ -53,7 +53,7 @@ $assets = @()
 $tgz = Join-Path $Base "dsh-experience-library-$Version.tgz"
 if (-not (Test-Path $tgz)) { throw "找不到 $tgz（先在 plugin 目录 npm pack 并复制到 release 根目录）" }
 $assets += @{ path = $tgz; name = (Split-Path $tgz -Leaf) }
-if ($ModelZip) {
+if ($ModelZip -ne "0") {
   $model = Join-Path $Base 'bge-small-zh-onnx.zip'
   if (Test-Path $model) { $assets += @{ path = $model; name = 'bge-small-zh-onnx.zip' } }
 }
