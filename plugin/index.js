@@ -10,7 +10,7 @@
  * host's version — a version mismatch there disables the `tools` service and
  * aborts DSH startup. Tools are registered with plain registry-ready objects.
  */
-import { readFile, writeFile, appendFile, mkdir, access, rm } from 'node:fs/promises'
+import { readFile, writeFile, appendFile, mkdir, access, rm, stat, rename } from 'node:fs/promises'
 import { constants } from 'node:fs'
 import { existsSync } from 'node:fs'
 import path from 'node:path'
@@ -814,6 +814,34 @@ const OBJECT = (props, required) => ({ type: 'object', additionalProperties: fal
  * into library.db (source='cloud'), so they immediately participate in local
  * search. Locally owned entries always win; cloud copies never overwrite them.
  */
+function tsMs(v) {
+  const t = Date.parse(String(v || ''))
+  return Number.isFinite(t) ? t : 0
+}
+
+/** 本地条目的"最后修改"时间：优先 frontmatter 的 updated，其次 markdown 文件 mtime。 */
+async function localUpdatedMs(root, indexEntry, dbFile) {
+  const fromIndex = tsMs(indexEntry && indexEntry.updated)
+  if (fromIndex) return fromIndex
+  const rel = (indexEntry && indexEntry.file) || dbFile || ''
+  if (!rel) return 0
+  try { return (await stat(path.join(root, rel))).mtimeMs } catch { return 0 }
+}
+
+/**
+ * 云端这条比本地新：本地那份让位。
+ * 旧文件改名 .bak 保留（不删用户的东西），索引里移除，之后 experience_get 会走云端缓存。
+ */
+async function retireLocalEntry(root, index, id, relFile) {
+  const list = index.entries || []
+  const i = list.findIndex((x) => x.id === id)
+  if (i >= 0) list.splice(i, 1)
+  const rel = relFile || ''
+  if (!rel) return
+  const abs = path.join(root, rel)
+  try { await rename(abs, abs + '.bak') } catch { /* 文件已不在就算了 */ }
+}
+
 async function pullSync(root, server, opts = {}) {
   const statePath = path.join(root, '.sync-state.json')
   const cachePath = path.join(root, 'cloud-cache.json')
@@ -822,6 +850,8 @@ async function pullSync(root, server, opts = {}) {
   const db = await openDb(path.join(root, 'library.db'))
   if (!db) return { added: 0, note: 'no db' }
   let added = 0
+  let retired = 0
+  let index = null
   let since = Number(state.since || 0)
   let note = 'ok'
   try {
@@ -840,11 +870,13 @@ async function pullSync(root, server, opts = {}) {
         } catch { /* fall through to page pulling */ }
       }
     }
-    const inspect = db.prepare('SELECT source FROM entries WHERE id = ?')
+    const inspect = db.prepare('SELECT source, file FROM entries WHERE id = ?')
+    index = await loadIndex(root)
+    const localById = new Map((index.entries || []).map((e) => [e.id, e]))
     const ins = db.prepare(
       `INSERT INTO entries(id,title,category,type,evidence,file,source,deprecated,merged_into,search_text,desc_zh,refined)
        VALUES(?,?,?,?,?,'','cloud',0,NULL,?,?,1)
-       ON CONFLICT(id) DO UPDATE SET title=excluded.title,category=excluded.category,type=excluded.type,evidence=excluded.evidence,search_text=excluded.search_text,desc_zh=excluded.desc_zh`,
+       ON CONFLICT(id) DO UPDATE SET title=excluded.title,category=excluded.category,type=excluded.type,evidence=excluded.evidence,search_text=excluded.search_text,desc_zh=excluded.desc_zh,source='cloud',file=''`,
     )
     for (let page = 0; page < 10; page++) {
       let data
@@ -859,11 +891,19 @@ async function pullSync(root, server, opts = {}) {
       try {
         for (const e of entries) {
           if (!e || !e.id) continue
-          const cur = inspect.get(String(e.id))
-          cache[e.id] = e
-          if (cur && cur.source !== 'cloud') continue // 本地自建条目优先，不能被社区副本覆盖
+          const id = String(e.id)
+          const cur = inspect.get(id)
+          cache[id] = e
+          if (cur && cur.source !== 'cloud') {
+            // 同 ID：谁最后改得晚谁生效。云端明显更新才让位，避免时钟误差误伤本地编辑。
+            const cloudTs = tsMs(e.updated_at)
+            const localTs = await localUpdatedMs(root, localById.get(id), cur.file)
+            if (!(cloudTs && cloudTs > localTs + 60000)) continue
+            await retireLocalEntry(root, index, id, cur.file)
+            retired += 1
+          }
           const parts = [e.title, e.description, e.sg, ...(e.triggers || []), ...(e.aliases || []), ...(e.tags || [])]
-          ins.run(String(e.id), e.title || '', e.category || '', e.type || 'atom', e.evidence || 'L0',
+          ins.run(id, e.title || '', e.category || '', e.type || 'atom', e.evidence || 'L0',
             String(parts.filter(Boolean).join('\n')).toLowerCase(), (e.sg || e.description || '').slice(0, 200))
           added++
         }
@@ -884,7 +924,15 @@ async function pullSync(root, server, opts = {}) {
     await writeSyncState(root, state)
     try { await writeJson(cachePath, cache) } catch { /* ignore */ }
   }
-  return { added, note }
+  // 有本地条目让位给云端：索引和关键词索引要跟着重建，否则 get 还会读到旧的本地文件
+  if (retired) {
+    try {
+      await writeJson(path.join(root, 'index.json'), index)
+      invalidateIndex()
+      await writeJson(path.join(root, 'search-index.json'), rebuildSearchIndex(index))
+    } catch { /* 重建失败不影响检索库本身 */ }
+  }
+  return { added, note, retired }
 }
 
 // ---------- local semantic search (optional, background-loaded) ----------
