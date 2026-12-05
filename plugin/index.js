@@ -67,10 +67,13 @@ function cmpVersion(a, b) {
 let updateCache = { at: 0, data: null }
 
 /** 查 GitHub 最新 Release（30 分钟缓存；失败静默，不影响任何功能）。 */
-async function checkUpdate(proxy) {
-  if (updateCache.data && Date.now() - updateCache.at < 30 * 60 * 1000) return updateCache.data
+async function checkUpdate(proxy, opts = {}) {
+  const fresh = !!opts.fresh
+  if (!fresh && updateCache.data && Date.now() - updateCache.at < 30 * 60 * 1000) return updateCache.data
   const self = await selfInfo()
-  const data = { current: self.version, latest: '', behind: false, url: '', tarball: '', checkedAt: new Date().toISOString(), error: '' }
+  const data = { current: self.version, latest: '', behind: false, url: '', tarball: '', checkedAt: new Date().toISOString(), error: '', source: '' }
+
+  // 1) 优先走 GitHub API：能拿到资产名和发布说明
   try {
     const res = await proxyFetch(`https://api.github.com/repos/${UPDATE_REPO}/releases/latest`, {
       headers: { accept: 'application/vnd.github+json', 'user-agent': 'dsh-experience-library' },
@@ -83,12 +86,36 @@ async function checkUpdate(proxy) {
       const asset = (rel.assets || []).find((a) => /\.tgz$/i.test(String(a.name || '')))
       data.tarball = asset ? String(asset.browser_download_url || '') : ''
       data.behind = !!data.latest && cmpVersion(data.latest, self.version) > 0
+      data.source = 'api'
     } else {
-      data.error = 'server ' + (res ? res.status : '?')
+      data.error = 'api ' + (res ? res.status : '?')
     }
   } catch (e) {
     data.error = String((e && e.message) || e).slice(0, 160)
   }
+
+  // 2) API 失败（常见是未登录 403 限流：60 次/小时）时走 releases/latest 的 302 跳转。
+  //    跳转不消耗 API 配额，资产地址按约定拼出来，足够用来升级。
+  if (!data.latest) {
+    try {
+      const res = await proxyFetch(`https://github.com/${UPDATE_REPO}/releases/latest`, { timeoutMs: 8000, maxRedirects: 0 })
+      let loc = ''
+      if (res && res.headers && res.headers.location) loc = String(res.headers.location)
+      else if (res && res.url) loc = String(res.url)
+      const m = /\/tag\/v?([0-9][0-9.]*)/.exec(loc)
+      if (m) {
+        data.latest = m[1]
+        data.url = `https://github.com/${UPDATE_REPO}/releases/tag/v${m[1]}`
+        data.tarball = `https://github.com/${UPDATE_REPO}/releases/download/v${m[1]}/dsh-experience-library-${m[1]}.tgz`
+        data.behind = cmpVersion(data.latest, self.version) > 0
+        data.source = 'redirect'
+        data.error = ''
+      }
+    } catch (e) {
+      if (!data.error) data.error = String((e && e.message) || e).slice(0, 120)
+    }
+  }
+
   updateCache = { at: Date.now(), data }
   return data
 }
@@ -1187,7 +1214,7 @@ function startUsageServer(root) {
     }
 
     if (route === '/update') {
-      send(200, await checkUpdate(explicitProxy))
+      send(200, await checkUpdate(explicitProxy, { fresh: u.searchParams.get('nocache') === '1' }))
       return
     }
 

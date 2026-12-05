@@ -177,7 +177,7 @@ window.__ModuleLoader__.load({
       const [result, setResult] = React.useState(null)
       React.useEffect(() => {
         let alive = true
-        fetch(`${BASE}/update`).then((r) => r.json()).then((d) => { if (alive) setInfo(d) }).catch(() => {})
+        fetch(`${BASE}/update?nocache=1`).then((r) => r.json()).then((d) => { if (alive) setInfo(d) }).catch(() => {})
         return () => { alive = false }
       }, [])
       if (!info || !info.behind) return null
