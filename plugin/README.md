@@ -108,6 +108,17 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 
 Detailed steps: [INSTALL.md](INSTALL.md)
 
+
+## Requirement board (v2.4+, persistent across tasks)
+
+The plugin keeps a **requirement board** (`requirements.json` next to the library) built from the conversation history. It exists so the agent never forgets an earlier requirement while doing a new task.
+
+- Domains: 经验库插件 / K50G 刷机与解锁 / 上云与分发 / 插件工程与工具 / 记录与取证 / 电脑维护 / 需求管理
+- Each requirement: original ask, **improved/replaced wording**, status, priority, source turn/time/quote, revision history
+- `📌 fixed` requirements must not regress (e.g. lexical-contract sync, embedding retrieval, segmented experiences, silent sync, one-line install)
+- Tools: `requirements_list` / `requirements_get` / `requirements_add` / `requirements_update`
+- The skill instructs the agent to call `requirements_list` at the **start of every task**, and to record new/changed requirements
+- A dedicated sidebar card shows total count, domain counts and fixed-requirement count (refresh the page after install)
 ## What the agent gets
 
 | Tool | Purpose |

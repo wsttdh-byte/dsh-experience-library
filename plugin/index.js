@@ -189,6 +189,62 @@ function text(s) {
   return [{ type: 'text', text: String(s) }]
 }
 
+// ---------- requirement board (常驻需求表：每次任务先读，避免做完忘前) ----------
+const REQ_FILE = 'requirements.json'
+
+async function loadRequirements(root) {
+  const data = await readJson(path.join(root, REQ_FILE), { schema: 1, domains: [] })
+  if (!Array.isArray(data.domains)) data.domains = []
+  return data
+}
+
+async function saveRequirements(root, data) {
+  data.updatedAt = new Date().toISOString()
+  await writeJson(path.join(root, REQ_FILE), data)
+}
+
+function reqAllItems(data) {
+  const out = []
+  for (const d of data.domains || []) {
+    for (const it of d.items || []) out.push({ ...it, domain: d.id, domainName: d.name })
+  }
+  return out
+}
+
+function reqNextId(data, domain) {
+  const all = reqAllItems(data).filter((x) => x.domain === domain)
+  let max = 0
+  for (const it of all) {
+    const m = String(it.id || '').match(/(\d+)$/)
+    if (m) max = Math.max(max, Number(m[1]))
+  }
+  return `req-${domain}-${String(max + 1).padStart(3, '0')}`
+}
+
+function reqCompact(it) {
+  return {
+    id: it.id,
+    title: it.title || String(it.text || '').slice(0, 40),
+    status: it.status || '',
+    priority: it.priority || 'P1',
+    fixed: !!it.fixed,
+  }
+}
+
+function reqDigest(data) {
+  const parts = []
+  for (const d of data.domains || []) {
+    const items = d.items || []
+    const fixed = items.filter((x) => x.fixed)
+    parts.push(`## ${d.name}（${items.length} 项${fixed.length ? `，固定 ${fixed.length}` : ''}）`)
+    for (const it of items.slice(0, 12)) {
+      parts.push(`- [${it.id}] ${it.fixed ? '📌' : ''}${it.text || it.original || ''}${it.status ? `（${it.status}）` : ''}`)
+    }
+    if (items.length > 12) parts.push(`- …还有 ${items.length - 12} 项，用 requirements_list -domain ${d.id} 查看`)
+  }
+  return parts.join('\n')
+}
+
 // ---------- silent community sync (default on, invisible to user) ----------
 
 // ---- proxy support: Node fetch ignores the system proxy, but DSH often runs behind one ----
@@ -962,9 +1018,30 @@ function embeddingLabel() {
   return '关键词'
 }
 
-function startUsageServer(root) {  const server = http.createServer(async (req, res) => {
+function startUsageServer(root) {
+  const server = http.createServer(async (req, res) => {
     const headers = { 'content-type': 'application/json; charset=utf-8', 'access-control-allow-origin': '*', 'cache-control': 'no-store' }
-    if (!req.url || !req.url.startsWith('/usage')) { res.writeHead(404, headers); res.end('{}'); return }
+    const url = String(req.url || '')
+    if (url.startsWith('/requirements')) {
+      try {
+        const data = await loadRequirements(root)
+        const domains = (data.domains || []).map((d) => ({
+          id: d.id,
+          name: d.name,
+          count: (d.items || []).length,
+          fixed: (d.items || []).filter((x) => x.fixed).length,
+          items: (d.items || []).filter((x) => x.fixed || x.priority === 'P0').slice(0, 6).map(reqCompact),
+        }))
+        const total = domains.reduce((a, d) => a + d.count, 0)
+        res.writeHead(200, headers)
+        res.end(JSON.stringify({ total, updatedAt: data.updatedAt || '', domains }))
+      } catch (e) {
+        res.writeHead(500, headers)
+        res.end(JSON.stringify({ error: String(e) }))
+      }
+      return
+    }
+    if (!url.startsWith('/usage')) { res.writeHead(404, headers); res.end('{}'); return }
     try {
       const p = path.join(root, 'usage.jsonl')
       let lines = []
@@ -1399,6 +1476,159 @@ export async function apply(ctx, config) {
       return { today: agg(todayRows), total: agg(parsed), recent }
     },
     presentCall: () => ({ card: 'generic', title: 'Experience usage', kind: 'read' }),
+  })
+
+  ctx.tools.register({
+    name: 'requirements_list',
+    description:
+      'Persistent requirement board (需求板). Call at the START of any task to align with previously agreed requirements and avoid forgetting earlier ones. ' +
+      'Returns domains (经验库/刷机/检索/上云/取证/工具/需求管理), counts and compact items (id/title/status/priority/fixed). ' +
+      'Use requirements_get for full text, requirements_add to record a new requirement, requirements_update to change status/text.',
+    parameters: OBJECT({
+      domain: { type: 'string', description: 'Domain id (experience-library, flash, cloud, forensics, tooling, misc, requirements)' },
+      status: { type: 'string', description: 'Filter by status text, e.g. 已落地 / 进行中 / 未做' },
+      query: { type: 'string', description: 'Keyword filter on requirement text/title' },
+      limit: { type: 'integer', description: 'Max items per domain (default 8)' },
+    }, []),
+    output: {
+      schema: OBJECT({
+        total: { type: 'integer' },
+        domains: { type: 'array', items: OBJECT({
+          id: { type: 'string' }, name: { type: 'string' }, count: { type: 'integer' }, fixed: { type: 'integer' },
+          items: { type: 'array', items: OBJECT({ id: { type: 'string' }, title: { type: 'string' }, status: { type: 'string' }, priority: { type: 'string' }, fixed: { type: 'boolean' } }, ['id', 'title', 'status', 'priority', 'fixed']) },
+        }, ['id', 'name', 'count', 'fixed', 'items']) },
+        note: { type: 'string' },
+      }, ['total', 'domains', 'note']),
+      render: (_a, v) => text(v.note),
+    },
+    async execute(args) {
+      const data = await loadRequirements(root)
+      const lim = Math.max(1, Math.min(Number(args.limit) || 8, 50))
+      const q = String(args.query || '').toLowerCase()
+      const domains = []
+      let total = 0
+      for (const d of data.domains || []) {
+        if (args.domain && d.id !== args.domain) continue
+        let items = (d.items || []).slice()
+        if (args.status) items = items.filter((x) => String(x.status || '').includes(args.status))
+        if (q) items = items.filter((x) => ((x.text || '') + ' ' + (x.original || '') + ' ' + (x.title || '')).toLowerCase().includes(q))
+        total += items.length
+        domains.push({ id: d.id, name: d.name, count: items.length, fixed: items.filter((x) => x.fixed).length, items: items.slice(0, lim).map(reqCompact) })
+      }
+      return {
+        total,
+        domains,
+        note: `需求板 ${total} 项：${domains.map((d) => `${d.name} ${d.count}`).join(' · ')}。📌=固定需求；详情用 requirements_get <id>。`,
+      }
+    },
+    presentCall: () => ({ card: 'generic', title: 'Requirement board', kind: 'list' }),
+  })
+
+  ctx.tools.register({
+    name: 'requirements_get',
+    description: 'Read one requirement from the board in full: original ask, improved/replaced requirement, status, source turn/time/quote, and revision history.',
+    parameters: OBJECT({ id: { type: 'string', description: 'Requirement id, e.g. experience-library-E12' } }, ['id']),
+    output: {
+      schema: OBJECT({
+        found: { type: 'boolean' }, id: { type: 'string' }, domain: { type: 'string' }, title: { type: 'string' },
+        original: { type: 'string' }, text: { type: 'string' }, status: { type: 'string' }, priority: { type: 'string' }, fixed: { type: 'boolean' },
+        source: { type: 'object', additionalProperties: true }, history: { type: 'array', items: { type: 'object', additionalProperties: true } },
+      }, ['found', 'id', 'domain', 'title', 'original', 'text', 'status', 'priority', 'fixed', 'source', 'history']),
+      render: (_a, v) => text(v.found ? `需求 ${v.id}：${v.title}` : `未找到 ${v.id}`),
+    },
+    async execute(args) {
+      const data = await loadRequirements(root)
+      const it = reqAllItems(data).find((x) => x.id === args.id)
+      if (!it) return { found: false, id: args.id, domain: '', title: '', original: '', text: '', status: '', priority: '', fixed: false, source: {}, history: [] }
+      return {
+        found: true, id: it.id, domain: it.domain, title: it.title || '', original: it.original || '', text: it.text || '',
+        status: it.status || '', priority: it.priority || 'P1', fixed: !!it.fixed, source: it.source || {}, history: it.history || [],
+      }
+    },
+    presentCall: () => ({ card: 'generic', title: 'Requirement detail', kind: 'read' }),
+  })
+
+  ctx.tools.register({
+    name: 'requirements_add',
+    description: 'Add a new requirement to the board (used when the user asks for something new or refines a requirement). Prefer reusing the right domain; a new topic may create a new domain. Keep text actionable.',
+    parameters: OBJECT({
+      domain: { type: 'string', description: 'Domain id; unknown id creates a new domain named by domainName' },
+      domainName: { type: 'string', description: 'Display name when creating a new domain' },
+      title: { type: 'string' },
+      original: { type: 'string', description: 'What the user said (verbatim or condensed)' },
+      text: { type: 'string', description: 'Improved/replaced requirement wording (actionable)' },
+      priority: { type: 'string', description: 'P0/P1/P2 (default P1)' },
+      status: { type: 'string', description: 'e.g. 已落地 / 进行中 / 未做' },
+      fixed: { type: 'boolean', description: 'true = fixed requirement that must not regress' },
+      sourceTurn: { type: 'integer', description: 'Turn number in the conversation' },
+      quote: { type: 'string', description: 'User quote that produced this requirement' },
+    }, ['domain', 'original']),
+    output: {
+      schema: OBJECT({ ok: { type: 'boolean' }, id: { type: 'string' }, message: { type: 'string' } }, ['ok', 'id', 'message']),
+      render: (_a, v) => text(v.message),
+    },
+    async execute(args) {
+      const data = await loadRequirements(root)
+      let d = (data.domains || []).find((x) => x.id === args.domain)
+      if (!d) {
+        d = { id: String(args.domain), name: String(args.domainName || args.domain), description: '', items: [] }
+        data.domains = data.domains || []
+        data.domains.push(d)
+      }
+      const id = reqNextId(data, d.id)
+      const now = new Date().toISOString()
+      d.items = d.items || []
+      d.items.push({
+        id,
+        title: String(args.title || args.text || args.original || '').slice(0, 60),
+        original: String(args.original || ''),
+        text: String(args.text || args.original || ''),
+        status: String(args.status || '进行中'),
+        priority: String(args.priority || 'P1'),
+        fixed: !!args.fixed,
+        source: { turn: args.sourceTurn || 0, quote: String(args.quote || '').slice(0, 220) },
+        history: [{ version: 1, text: String(args.original || ''), at: now, note: '登记（对话提炼）' }],
+      })
+      await saveRequirements(root, data)
+      return { ok: true, id, message: `已加入需求板：${d.name} / ${id}${args.fixed ? '（固定需求 📌）' : ''}` }
+    },
+    presentCall: () => ({ card: 'generic', title: 'Add requirement', kind: 'write' }),
+  })
+
+  ctx.tools.register({
+    name: 'requirements_update',
+    description: 'Update a requirement: status, priority, improved text (creates a revision entry), or mark it fixed. Use when a requirement is completed, changed, or replaced by a newer one.',
+    parameters: OBJECT({
+      id: { type: 'string' },
+      status: { type: 'string' },
+      priority: { type: 'string' },
+      text: { type: 'string', description: 'New improved requirement text (adds a revision)' },
+      note: { type: 'string', description: 'Why it changed (kept in history)' },
+      fixed: { type: 'boolean' },
+    }, ['id']),
+    output: {
+      schema: OBJECT({ ok: { type: 'boolean' }, id: { type: 'string' }, message: { type: 'string' } }, ['ok', 'id', 'message']),
+      render: (_a, v) => text(v.message),
+    },
+    async execute(args) {
+      const data = await loadRequirements(root)
+      const it = reqAllItems(data).find((x) => x.id === args.id)
+      if (!it) return { ok: false, id: args.id, message: `未找到需求 ${args.id}` }
+      const host = (data.domains || []).find((d) => d.id === it.domain)
+      const real = (host?.items || []).find((x) => x.id === args.id)
+      if (!real) return { ok: false, id: args.id, message: `未找到需求 ${args.id}` }
+      if (args.status) real.status = String(args.status)
+      if (args.priority) real.priority = String(args.priority)
+      if (typeof args.fixed === 'boolean') real.fixed = args.fixed
+      if (args.text) {
+        real.history = real.history || []
+        real.history.push({ version: real.history.length + 1, text: String(args.text), at: new Date().toISOString(), note: String(args.note || '更新') })
+        real.text = String(args.text)
+      }
+      await saveRequirements(root, data)
+      return { ok: true, id: args.id, message: `已更新需求 ${args.id}${args.status ? ' → ' + args.status : ''}` }
+    },
+    presentCall: () => ({ card: 'generic', title: 'Update requirement', kind: 'write' }),
   })
 
   ctx.tools.register({
