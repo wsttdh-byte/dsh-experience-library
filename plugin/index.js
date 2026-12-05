@@ -773,11 +773,12 @@ function cosineInt8(a, b) {
 }
 
 async function loadEmbedVectors(db) {
-  const rows = db.prepare('SELECT id, v FROM embeddings').all()
+  const rows = db.prepare('SELECT id, v, dim FROM embeddings').all()
   const m = new Map()
   for (const r of rows) {
     const buf = r.v
     m.set(r.id, new Int8Array(buf.buffer, buf.byteOffset, buf.byteLength))
+    if (!embedState.dim && r.dim) embedState.dim = Number(r.dim)
   }
   embedVecs = m
   return m.size
