@@ -154,18 +154,38 @@ async function performUpgrade(root, proxy) {
   if (buf.length < 4096 || buf[0] !== 0x1f || buf[1] !== 0x8b) return { ok: false, error: '下载内容不是有效的 tgz' }
   await writeFile(dst, buf)
 
-  const pnpm = process.platform === 'win32' ? 'pnpm.cmd' : 'pnpm'
-  const run = await new Promise((resolve) => {
-    let out = ''
-    let child
-    try {
-      child = spawn(pnpm, ['add', `file:${dst}`], { cwd: profileDir, shell: process.platform === 'win32', windowsHide: true })
-    } catch (e) { resolve({ code: -1, out: String(e) }); return }
-    child.stdout?.on('data', (d) => { out += String(d) })
-    child.stderr?.on('data', (d) => { out += String(d) })
-    child.on('error', (e) => resolve({ code: -1, out: out + String(e) }))
-    child.on('close', (code) => resolve({ code, out }))
-  })
+  // pnpm 版本必须和装 profile 的那个一致，否则报 "installed with a different major
+  // version of pnpm" 直接失败。优先用 DSH 自带的那份（借 Electron 的 node 运行），
+  // 找不到再退回 PATH 里的 pnpm。
+  const runners = []
+  const exe = process.execPath || ''
+  if (exe) {
+    const cjs = path.join(path.dirname(exe), 'resources', 'runtime', 'primary-runtime', 'dependencies', 'pnpm', 'bin', 'pnpm.cjs')
+    if (existsSync(cjs)) runners.push({ cmd: exe, prefix: [cjs], env: { ELECTRON_RUN_AS_NODE: '1' }, label: 'DSH 自带 pnpm' })
+  }
+  runners.push({ cmd: process.platform === 'win32' ? 'pnpm.cmd' : 'pnpm', prefix: [], env: {}, label: 'PATH pnpm' })
+
+  let run = { code: -1, out: '没有可用的 pnpm' }
+  for (const r of runners) {
+    const res = await new Promise((resolve) => {
+      let out = ''
+      let child
+      try {
+        child = spawn(r.cmd, [...r.prefix, 'add', `file:${dst}`], {
+          cwd: profileDir,
+          shell: r.prefix.length === 0 && process.platform === 'win32',
+          windowsHide: true,
+          env: { ...process.env, ...r.env },
+        })
+      } catch (e) { resolve({ code: -1, out: String(e) }); return }
+      child.stdout?.on('data', (d) => { out += String(d) })
+      child.stderr?.on('data', (d) => { out += String(d) })
+      child.on('error', (e) => resolve({ code: -1, out: out + String(e) }))
+      child.on('close', (code) => resolve({ code, out }))
+    })
+    run = { ...res, out: `[${r.label}] ${res.out}` }
+    if (res.code === 0) break
+  }
   return {
     ok: run.code === 0,
     version: info.latest,
