@@ -1030,7 +1030,7 @@ function startUsageServer(root) {
           name: d.name,
           count: (d.items || []).length,
           fixed: (d.items || []).filter((x) => x.fixed).length,
-          items: (d.items || []).filter((x) => x.fixed || x.priority === 'P0').slice(0, 6).map(reqCompact),
+          items: (d.items || []).map(reqCompact),
         }))
         const total = domains.reduce((a, d) => a + d.count, 0)
         res.writeHead(200, headers)
@@ -1057,9 +1057,21 @@ function startUsageServer(root) {
         unique: new Set(rows.filter((r) => r.tool === 'get' || r.tool === 'search').map((r) => r.id).filter(Boolean)).size,
       })
       const today = parsed.filter((r) => String(r.time || '').slice(0, 10) === day)
-      const recent = parsed.slice(-5).reverse().map((r) => ({ id: r.id || '', title: r.title || '', time: r.time || '' }))
+      const recent = parsed.slice(-8).reverse().map((r) => ({ id: r.id || '', title: r.title || '', time: r.time || '', tool: r.tool || '' }))
+      let library = { active: 0, refined: 0, categories: 0, gaps: 0 }
+      try {
+        const db = await openDb(path.join(root, 'library.db'))
+        if (db) {
+          library.active = db.prepare('SELECT count(*) AS n FROM entries WHERE deprecated = 0').get().n || 0
+          library.refined = db.prepare('SELECT count(*) AS n FROM entries WHERE deprecated = 0 AND refined = 1').get().n || 0
+          library.categories = db.prepare('SELECT count(DISTINCT category) AS n FROM entries WHERE deprecated = 0').get().n || 0
+          db.close()
+        }
+        const gaps = await readJson(path.join(root, 'gaps.json'), { gaps: {} })
+        library.gaps = Object.keys(gaps.gaps || {}).length
+      } catch { /* best effort */ }
       res.writeHead(200, headers)
-      res.end(JSON.stringify({ today: agg(today), total: agg(parsed), recent }))
+      res.end(JSON.stringify({ today: agg(today), total: agg(parsed), recent, library }))
     } catch (e) {
       res.writeHead(500, headers)
       res.end(JSON.stringify({ error: String(e) }))

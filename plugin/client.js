@@ -1,5 +1,5 @@
 window.__ModuleLoader__.load({
-  id: '@local/dsh-experience-library',
+  id: 'dsh-experience-library',
   factory(require) {
     const React = require('react')
     const h = React.createElement
@@ -21,6 +21,14 @@ window.__ModuleLoader__.load({
       color: 'var(--dsw-alias-text-secondary, #666)',
     }
 
+    const panelStyle = {
+      margin: '4px 0 6px', padding: '6px 8px', borderRadius: 8,
+      background: 'var(--dsw-alias-bg-secondary, rgba(127,127,127,0.08))',
+      fontSize: 12, lineHeight: 1.5, maxHeight: 220, overflowY: 'auto',
+    }
+
+    const linkStyle = { cursor: 'pointer', opacity: 0.7, textDecoration: 'underline dotted' }
+
     function useJson(url, interval) {
       const [data, setData] = React.useState(null)
       React.useEffect(() => {
@@ -37,40 +45,56 @@ window.__ModuleLoader__.load({
 
     function UsageCard() {
       const s = useJson('http://127.0.0.1:47821/usage', 5000)
+      const [open, setOpen] = React.useState(false)
       const today = (s && s.today) || { calls: 0, unique: 0, records: 0 }
       const total = (s && s.total) || { calls: 0, records: 0 }
+      const lib = (s && s.library) || { active: 0, refined: 0, categories: 0, gaps: 0 }
       const recent = (s && s.recent) || []
-      return h('div', {
-        style: rowStyle,
-        title: recent.length ? recent.map((r) => r.title).join('\n') : '经验库使用统计',
-      }, [
-        h('span', { key: 't', style: { fontWeight: 600 } }, '经验库'),
-        h('span', { key: 'a' }, '今日'),
-        chip('使用', today.calls),
-        chip('条数', today.unique),
-        chip('沉淀', today.records),
-        h('span', { key: 'b', style: { opacity: 0.6 } }, '累计 ' + total.calls + ' 次'),
+      const icon = { search: '🔍', get: '📖', record: '✏️' }
+      return h('div', {}, [
+        h('div', { key: 'bar', style: rowStyle }, [
+          h('span', { key: 't', style: { fontWeight: 600 } }, '经验库'),
+          chip('有效', lib.active),
+          chip('今日用', today.calls),
+          chip('今日沉淀', today.records),
+          chip('累计用', total.calls),
+          h('span', { key: 'more', style: linkStyle, onClick: () => setOpen(!open) }, open ? '收起使用记录 ▲' : '使用记录 ▼'),
+        ]),
+        open ? h('div', { key: 'panel', style: panelStyle },
+          recent.length
+            ? recent.map((r, i) => h('div', { key: i }, `${icon[r.tool] || '·'} ${String(r.time || '').slice(11, 19)}  ${r.title || r.id}`))
+            : h('div', { style: { opacity: 0.6 } }, '暂无使用记录')) : null,
       ])
     }
 
     function RequirementsCard() {
       const s = useJson('http://127.0.0.1:47821/requirements', 15000)
+      const [openDomain, setOpenDomain] = React.useState('')
+      const [expanded, setExpanded] = React.useState(false)
       const domains = (s && s.domains) || []
       const total = (s && s.total) || 0
       const fixed = domains.reduce((a, d) => a + (d.fixed || 0), 0)
-      const tip = domains.map((d) => d.name + ' ' + d.count).join('\n')
-      return h('div', {
-        style: rowStyle,
-        title: '需求板（常驻）：' + tip + '\n每次任务开始先 requirements_list，避免做完忘前。',
-      }, [
-        h('span', { key: 't', style: { fontWeight: 600 } }, '需求板'),
-        chip('总数', total),
-        chip('领域', domains.length),
-        chip('固定', fixed + '📌'),
-        ...domains.slice(0, 4).map((d) => h('span', {
-          key: d.id,
-          style: { opacity: 0.75, fontSize: 12 },
-        }, d.name + ' ' + d.count)),
+      return h('div', {}, [
+        h('div', { key: 'bar', style: rowStyle }, [
+          h('span', { key: 't', style: { fontWeight: 600 } }, '需求板'),
+          chip('总数', total),
+          chip('领域', domains.length),
+          chip('固定', fixed + '📌'),
+          h('span', { key: 'more', style: linkStyle, onClick: () => { setExpanded(!expanded); setOpenDomain('') } }, expanded ? '收起需求 ▲' : '展开需求 ▼'),
+        ]),
+        expanded ? h('div', { key: 'panel', style: panelStyle }, [
+          ...domains.map((d) => h('div', { key: d.id }, [
+            h('div', {
+              key: 'h', style: { cursor: 'pointer', padding: '2px 0' },
+              onClick: () => setOpenDomain(openDomain === d.id ? '' : d.id),
+            }, `${openDomain === d.id ? '▾' : '▸'} ${d.name}（${d.count}）`),
+            openDomain === d.id
+              ? h('div', { key: 'items', style: { paddingLeft: 14 } },
+                (d.items || []).map((it) => h('div', { key: it.id, style: { opacity: it.status && it.status.includes('已落') ? 0.65 : 1 } },
+                  `${it.fixed ? '📌' : '·'} [${it.priority}] ${it.title}${it.status ? '（' + it.status + '）' : ''}`)))
+              : null,
+          ])),
+        ]) : null,
       ])
     }
 
