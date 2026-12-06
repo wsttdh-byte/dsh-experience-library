@@ -285,6 +285,7 @@ function entryFrontmatter(args, version) {
   L.push('conditions:')
   for (const [k, v] of Object.entries(args.conditions || {})) L.push(`  ${k}: ${JSON.stringify(String(v))}`)
   if (args.type === 'recipe' && Array.isArray(args.steps) && args.steps.length) yamlList(L, 'steps', args.steps)
+  if (Array.isArray(args.related) && args.related.length) yamlList(L, 'related', args.related)
   L.push('deprecated: false')
   L.push('---')
   return L.join('\n')
@@ -1295,11 +1296,25 @@ function startUsageServer(root) {
       if (embedState.status === 'ready') {
         try { matches = await fuseHybrid(root, q, limit, undefined, matches) } catch { /* 保持关键词结果 */ }
       }
+      // 面板同样要能看到前提条件与同族版本，方便判断"这条能不能套在我这台机器上"
+      const enrich = new Map()
+      try {
+        const idx = await loadIndex(root)
+        for (const e of idx.entries || []) enrich.set(e.id, e)
+        const cache = await readJson(path.join(root, 'cloud-cache.json'), {})
+        for (const [k, v] of Object.entries(cache)) if (!enrich.has(k)) enrich.set(k, v)
+      } catch { /* 富化失败不影响召回 */ }
       send(200, {
-        matches: (matches || []).map((m) => ({
-          id: m.id, title: m.title || '', category: m.category || '',
-          evidence: m.evidence || '', score: m.score || 0, snippet: m.snippet || '',
-        })),
+        matches: (matches || []).map((m) => {
+          const e = enrich.get(m.id) || null
+          const out = {
+            id: m.id, title: m.title || '', category: m.category || '',
+            evidence: m.evidence || '', score: m.score || 0, snippet: m.snippet || '',
+          }
+          if (e && e.conditions && Object.keys(e.conditions).length) out.conditions = e.conditions
+          if (e && Array.isArray(e.related) && e.related.length) out.related = e.related
+          return out
+        }),
       })
       return
     }
@@ -1485,7 +1500,7 @@ export async function apply(ctx, config) {
     }, ['query']),
     output: {
       schema: OBJECT({
-        matches: { type: 'array', items: OBJECT({ id: { type: 'string' }, title: { type: 'string' }, evidence: { type: 'string' }, category: { type: 'string' }, score: { type: 'integer' }, refined: { type: 'boolean' }, snippet: { type: 'string' }, cloud: { type: 'boolean' } }, ['id', 'title', 'evidence', 'category', 'score', 'refined', 'snippet']) },
+        matches: { type: 'array', items: OBJECT({ id: { type: 'string' }, title: { type: 'string' }, evidence: { type: 'string' }, category: { type: 'string' }, score: { type: 'integer' }, refined: { type: 'boolean' }, snippet: { type: 'string' }, cloud: { type: 'boolean' }, conditions: { type: 'object', additionalProperties: true }, related: { type: 'array', items: { type: 'string' } } }, ['id', 'title', 'evidence', 'category', 'score', 'refined', 'snippet']) },
         note: { type: 'string' },
       }, ['matches', 'note']),
       render: (_a, v) => text(v.matches.length ? `召回 ${v.matches.length} 条候选（需自行精排）。` : '无召回：按规则可记缺口。'),
@@ -1512,10 +1527,28 @@ export async function apply(ctx, config) {
         if (cloud.length) matches = cloud
       }
       if (matches.length) await appendUsage(root, 'search', matches[0].id, matches[0].title)
+      // 把"前提条件"和"同族版本"带给模型：不然它没法判断这条配方能不能套在当前机型上
+      if (matches.length) {
+        try {
+          const idx = await loadIndex(root)
+          const byId = new Map((idx.entries || []).map((e) => [e.id, e]))
+          const cache = await readJson(path.join(root, 'cloud-cache.json'), {})
+          matches = matches.map((m) => {
+            const e = byId.get(m.id) || cache[m.id] || null
+            if (!e) return m
+            const out = { ...m }
+            if (e.conditions && Object.keys(e.conditions).length) out.conditions = e.conditions
+            if (Array.isArray(e.related) && e.related.length) out.related = e.related
+            return out
+          })
+        } catch { /* 富化失败不影响召回 */ }
+      }
       return {
         matches,
         note: matches.length
-          ? `召回结果可能含噪声，请读候选摘要做语义精排；必要时读对应板块。｜检索模式：${embeddingLabel()}`
+          ? `召回结果可能含噪声，请读候选摘要做语义精排；必要时读对应板块。` +
+            `｜**先核对 conditions（前提条件）**：与当前环境一致才可直接套用；不一致就不要硬套——优先看 related 里有没有对应机型/环境的版本，没有就跟用户确认差异，确认后经验证再沉淀一版新的（记 related 指向原条目）。` +
+            `｜检索模式：${embeddingLabel()}`
           : `无召回。没有对应类目时记缺口并自行解决；解决了就静默沉淀。｜检索模式：${embeddingLabel()}`,
       }
     },
@@ -1601,6 +1634,7 @@ export async function apply(ctx, config) {
       conditions: { type: 'object', additionalProperties: true, description: 'Initial conditions as key-value strings.' },
       segment: { type: 'string', description: 'Required for atom: short capability name.' },
       steps: { type: 'array', items: { type: 'string' }, description: 'Required for recipe: ordered atom ids.' },
+      related: { type: 'array', items: { type: 'string' }, description: 'Same recipe in another environment/model (variant). Keeps versions linked so search can point at the right one.' },
       body: { type: 'string', description: 'Markdown body (problem, solution, verification).' },
       version: { type: 'integer', description: 'New version when updating an existing id.' },
     }, ['id', 'type', 'title', 'category', 'description', 'triggers']),
@@ -1633,6 +1667,7 @@ export async function apply(ctx, config) {
           tags: args.tags || [],
           description: args.description,
           conditions: args.conditions || {},
+          related: args.related || [],
           category: args.category,
           title: args.title,
           file: relFile,
@@ -1653,6 +1688,7 @@ export async function apply(ctx, config) {
           deprecated: false,
           description: args.description,
           conditions: args.conditions || {},
+          related: args.related || [],
           tags: args.tags || [],
           steps: args.type === 'recipe' ? (args.steps || []) : undefined,
         })
