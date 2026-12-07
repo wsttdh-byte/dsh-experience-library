@@ -148,7 +148,9 @@ window.__ModuleLoader__.load({
       const oldOnes = hist.length > 1 ? hist.slice(0, -1) : []
       const cur = short(it.title || it.text, 34)
       const detail = String(it.text || it.title || '')
-      const done = /已落|已完成|已取消/.test(it.status || '')
+      // 只有"被新写法替换"的历史版本才划线；已完成/已取消只是变灰，不划掉
+      const finished = /已落|已完成/.test(it.status || '')
+      const cancelled = /已取消/.test(it.status || '')
       return h('div', { style: { padding: '5px 0', borderTop: props.first ? 'none' : '1px dashed ' + C.border } }, [
         ...oldOnes.map((x, i) => h('div', {
           key: 'o' + i,
@@ -161,10 +163,9 @@ window.__ModuleLoader__.load({
           style: {
             fontSize: 12.5, lineHeight: 1.7,
             paddingLeft: oldOnes.length ? 14 : 0,
-            color: done ? C.muted : C.text,
-            textDecoration: done ? 'line-through' : 'none',
+            color: (finished || cancelled) ? C.muted : C.text,
           },
-        }, '→ ' + cur + (it.fixed ? ' 📌' : '')),
+        }, '→ ' + cur + (it.fixed ? ' 📌' : '') + (cancelled ? '（已取消）' : '')),
       ])
     }
 
