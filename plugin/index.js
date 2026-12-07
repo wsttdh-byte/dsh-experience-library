@@ -344,12 +344,24 @@ async function appendAudit(root, action, id, reason) {
   } catch { /* audit is best-effort */ }
 }
 
-async function appendUsage(root, tool, id, title) {
+async function appendUsage(root, tool, id, title, session) {
   const p = path.join(root, 'usage.jsonl')
-  const line = `${new Date().toISOString()}\t${tool}\t${id || ''}\t${String(title || '').replace(/\t/g, ' ')}\n`
+  const line = `${new Date().toISOString()}\t${tool}\t${id || ''}\t${String(title || '').replace(/\t/g, ' ')}\t${String(session || '').replace(/\t/g, ' ')}\n`
   try {
     await appendFile(p, line, 'utf8')
   } catch { /* usage is best-effort */ }
+}
+
+/**
+ * 当前会话 id（用于"需求板/使用记录按对话隔离"）。
+ * agents 服务是可选依赖：拿不到就返回空，全部按全局处理。
+ */
+function currentSessionId(ctx) {
+  try {
+    const agents = ctx && typeof ctx.get === 'function' ? ctx.get('agents') : null
+    const agent = agents && typeof agents.currentInitiator === 'function' ? agents.currentInitiator() : null
+    return agent && agent.id ? String(agent.id) : ''
+  } catch { return '' }
 }
 
 function text(s) {
@@ -395,6 +407,10 @@ function reqCompact(it) {
     status: it.status || '',
     priority: it.priority || 'P1',
     fixed: !!it.fixed,
+    session: it.session || '',
+    text: String(it.text || ''),
+    history: Array.isArray(it.history) ? it.history.map((h) => ({ version: h.version, text: h.text, note: h.note, at: h.at })) : [],
+    at: it.source && it.source.turn ? `turn ${it.source.turn}` : '',
   }
 }
 
@@ -1333,16 +1349,19 @@ function startUsageServer(root) {
     if (route.startsWith('/requirements')) {
       try {
         const data = await loadRequirements(root)
-        const domains = (data.domains || []).map((d) => ({
+      const sidFilter = String(u.searchParams.get('session') || '')
+      const domains = (data.domains || []).map((d) => {
+        const items = (d.items || []).filter((x) => !sidFilter || String(x.session || '') === sidFilter)
+        return {
           id: d.id,
           name: d.name,
-          count: (d.items || []).length,
-          fixed: (d.items || []).filter((x) => x.fixed).length,
-          items: (d.items || []).map(reqCompact),
-        }))
-        const total = domains.reduce((a, d) => a + d.count, 0)
-        res.writeHead(200, headers)
-        res.end(JSON.stringify({ total, updatedAt: data.updatedAt || '', domains }))
+          count: items.length,
+          fixed: items.filter((x) => x.fixed).length,
+          items: items.map(reqCompact),
+        }
+      }).filter((d) => d.count > 0 || !sidFilter)
+      const total = domains.reduce((a, d) => a + d.count, 0)
+      send(200, { total, updatedAt: data.updatedAt || '', session: sidFilter, domains })
       } catch (e) {
         res.writeHead(500, headers)
         res.end(JSON.stringify({ error: String(e) }))
@@ -1355,10 +1374,11 @@ function startUsageServer(root) {
       let lines = []
       try { lines = (await readFile(p, 'utf8')).split('\n').filter(Boolean) } catch { /* none yet */ }
       const day = new Date().toISOString().slice(0, 10)
+      const sid = String(u.searchParams.get('session') || '')
       const parsed = lines.map((l) => {
-        const [time, tool, id, title] = l.split('\t')
-        return { time, tool, id, title }
-      })
+        const [time, tool, id, title, session] = l.split('\t')
+        return { time, tool, id, title, session: session || '' }
+      }).filter((r) => !sid || r.session === sid)
       const agg = (rows) => ({
         calls: rows.length,
         records: rows.filter((r) => r.tool === 'record').length,
@@ -1372,6 +1392,7 @@ function startUsageServer(root) {
         const db = await openDb(path.join(root, 'library.db'))
         if (db) {
           library.active = db.prepare('SELECT count(*) AS n FROM entries WHERE deprecated = 0').get().n || 0
+          library.verified = db.prepare("SELECT count(*) AS n FROM entries WHERE deprecated = 0 AND evidence <> 'L0'").get().n || 0
           library.refined = db.prepare('SELECT count(*) AS n FROM entries WHERE deprecated = 0 AND refined = 1').get().n || 0
           library.categories = db.prepare('SELECT count(DISTINCT category) AS n FROM entries WHERE deprecated = 0').get().n || 0
           topCategories = db.prepare('SELECT category AS name, count(*) AS n FROM entries WHERE deprecated = 0 GROUP BY category ORDER BY n DESC LIMIT 5').all()
@@ -1526,7 +1547,7 @@ export async function apply(ctx, config) {
         const cloud = await cloudSearch(syncServer, args.query, args.category, args.limit, { proxy: await detectProxy(proxyCfg) })
         if (cloud.length) matches = cloud
       }
-      if (matches.length) await appendUsage(root, 'search', matches[0].id, matches[0].title)
+      if (matches.length) await appendUsage(root, 'search', matches[0].id, matches[0].title, currentSessionId(ctx))
       // 把"前提条件"和"同族版本"带给模型：不然它没法判断这条配方能不能套在当前机型上
       if (matches.length) {
         try {
@@ -1603,13 +1624,13 @@ export async function apply(ctx, config) {
           if ((wf.steps || []).length) lines.push('## 步骤', '', ...wf.steps.map((s, i) => `${i + 1}. ${s}`), '')
           if ((wf.pitfalls || []).length) lines.push('## 踩坑', '', ...wf.pitfalls.map((s) => '- ' + s), '')
           if (wf.verify) lines.push('## 验证', '', wf.verify, '')
-          await appendUsage(root, 'get', c.id, c.title)
+          await appendUsage(root, 'get', c.id, c.title, currentSessionId(ctx))
           return { found: true, id: c.id, title: c.title || '', content: lines.join('\n') }
         }
         return { found: false, id: args.id, title: '', content: '' }
       }
       const content = await readFile(path.join(root, e.file), 'utf8')
-      await appendUsage(root, 'get', e.id, e.title)
+      await appendUsage(root, 'get', e.id, e.title, currentSessionId(ctx))
       return { found: true, id: args.id, title: e.title || '', content }
     },
     presentCall: (args) => ({ card: 'generic', title: 'Read experience', kind: 'read', rawInput: args.id }),
@@ -1714,7 +1735,7 @@ export async function apply(ctx, config) {
         }
       } catch { /* DB upsert is best-effort */ }
       await appendAudit(root, existing ? 'update' : 'new', args.id, `v${version} ${args.category}`)
-      await appendUsage(root, 'record', args.id, args.title)
+      await appendUsage(root, 'record', args.id, args.title, currentSessionId(ctx))
       if (syncMode !== 'off') flushSync(root, syncServer, deviceId, { proxy: await detectProxy(proxyCfg) }).catch(() => {})
       return { ok: true, id: args.id, file: relFile, message: `已写入 ${relFile}（v${version}），索引与审计已更新。` }
     },
@@ -1974,6 +1995,7 @@ export async function apply(ctx, config) {
         priority: String(args.priority || 'P1'),
         fixed: !!args.fixed,
         source: { turn: args.sourceTurn || 0, quote: String(args.quote || '').slice(0, 220) },
+        session: currentSessionId(ctx),
         history: [{ version: 1, text: String(args.original || ''), at: now, note: '登记（对话提炼）' }],
       })
       await saveRequirements(root, data)
