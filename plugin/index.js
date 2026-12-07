@@ -2026,6 +2026,7 @@ export async function apply(ctx, config) {
     description: 'Update a requirement: status, priority, improved text (creates a revision entry), or mark it fixed. Use when a requirement is completed, changed, or replaced by a newer one.',
     parameters: OBJECT({
       id: { type: 'string' },
+      title: { type: 'string', description: 'Short one-line summary (<=24 chars) shown on the board' },
       status: { type: 'string' },
       priority: { type: 'string' },
       text: { type: 'string', description: 'New improved requirement text (adds a revision)' },
@@ -2046,6 +2047,7 @@ export async function apply(ctx, config) {
       // 改之前先留底，状态/优先级/固定标记的变化也要写进 history，
       // 否则"什么时候被取消的、为什么"就永久丢失了。
       const before = { status: real.status, priority: real.priority, fixed: real.fixed }
+      if (args.title) real.title = String(args.title).slice(0, 40)
       if (args.status) real.status = String(args.status)
       if (args.priority) real.priority = String(args.priority)
       if (typeof args.fixed === 'boolean') real.fixed = args.fixed

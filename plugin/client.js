@@ -132,20 +132,32 @@ window.__ModuleLoader__.load({
       ])
     }
 
+    // 一句话总结：优先短标题；取第一句，超长截断
+    function short(s, n) {
+      let t = String(s || '').replace(/\s+/g, ' ').trim()
+      const m = t.match(/^[^。；;！!？?]{1,60}/)
+      if (m) t = m[0]
+      t = t.replace(/[，,、]$/, '')
+      return t.length > n ? t.slice(0, n) + '…' : t
+    }
+
     // 需求板：一条需求一个节点；历史里被淘汰的写法划掉，新写法缩进一行
     function ReqLine(props) {
       const it = props.it
       const hist = Array.isArray(it.history) ? it.history : []
       const oldOnes = hist.length > 1 ? hist.slice(0, -1) : []
-      const cur = it.text || it.title || ''
+      const cur = short(it.title || it.text, 34)
+      const detail = String(it.text || it.title || '')
       const done = /已落|已完成|已取消/.test(it.status || '')
       return h('div', { style: { padding: '5px 0', borderTop: props.first ? 'none' : '1px dashed ' + C.border } }, [
         ...oldOnes.map((x, i) => h('div', {
           key: 'o' + i,
+          title: String(x.text || ''),
           style: { fontSize: 11.5, color: C.muted, textDecoration: 'line-through', opacity: 0.65, lineHeight: 1.7 },
-        }, '→ ' + String(x.text || '').slice(0, 80))),
+        }, '→ ' + short(x.text, 30))),
         h('div', {
           key: 'c',
+          title: detail,
           style: {
             fontSize: 12.5, lineHeight: 1.7,
             paddingLeft: oldOnes.length ? 14 : 0,
@@ -153,8 +165,6 @@ window.__ModuleLoader__.load({
             textDecoration: done ? 'line-through' : 'none',
           },
         }, '→ ' + cur + (it.fixed ? ' 📌' : '')),
-        h('div', { key: 's', style: { fontSize: 10.5, color: C.muted, paddingLeft: oldOnes.length ? 14 : 0, marginTop: 1 } },
-          `${it.status || '未标'}${it.priority ? ' · ' + it.priority : ''}${it.at ? ' · ' + it.at : ''}`),
       ])
     }
 
