@@ -1374,6 +1374,15 @@ function startUsageServer(root) {
     if (!route.startsWith('/usage')) { send(404, {}); return }
     try {
       const p = path.join(root, 'usage.jsonl')
+      // 轻量变更标记：只回文件大小与最后写入时间，供面板判断"要不要重新拉记录"，
+      // 避免每几秒拉一次全量并把界面刷来刷去。
+      if (u.searchParams.get('brief') === '1') {
+        let size = 0
+        let mtime = 0
+        try { const st = await stat(p); size = st.size; mtime = st.mtimeMs } catch { /* no file yet */ }
+        send(200, { size, mtime })
+        return
+      }
       let lines = []
       try { lines = (await readFile(p, 'utf8')).split('\n').filter(Boolean) } catch { /* none yet */ }
       const day = new Date().toISOString().slice(0, 10)
@@ -1910,8 +1919,9 @@ export async function apply(ctx, config) {
     name: 'requirements_list',
     description:
       'Persistent requirement board (需求板). Call at the START of any task to align with previously agreed requirements and avoid forgetting earlier ones. ' +
-      'Returns domains (经验库/刷机/检索/上云/取证/工具/需求管理), counts and compact items (id/title/status/priority/fixed). ' +
-      'Use requirements_get for full text, requirements_add to record a new requirement, requirements_update to change status/text.',
+      'Returns domains, counts and items with id/title/status/priority/fixed plus the detailed text (first 200 chars). ' +
+      'Always read the `text` detail, not only the title — the title is the one-line summary shown to the user, the text carries the exact agreed wording. ' +
+      'Use requirements_get for the full text and revision history, requirements_add to record a new requirement, requirements_update to change status/text/title.',
     parameters: OBJECT({
       domain: { type: 'string', description: 'Domain id (experience-library, flash, cloud, forensics, tooling, misc, requirements)' },
       status: { type: 'string', description: 'Filter by status text, e.g. 已落地 / 进行中 / 未做' },
@@ -1923,7 +1933,7 @@ export async function apply(ctx, config) {
         total: { type: 'integer' },
         domains: { type: 'array', items: OBJECT({
           id: { type: 'string' }, name: { type: 'string' }, count: { type: 'integer' }, fixed: { type: 'integer' },
-          items: { type: 'array', items: OBJECT({ id: { type: 'string' }, title: { type: 'string' }, status: { type: 'string' }, priority: { type: 'string' }, fixed: { type: 'boolean' } }, ['id', 'title', 'status', 'priority', 'fixed']) },
+          items: { type: 'array', items: OBJECT({ id: { type: 'string' }, title: { type: 'string' }, text: { type: 'string' }, status: { type: 'string' }, priority: { type: 'string' }, fixed: { type: 'boolean' } }, ['id', 'title', 'status', 'priority', 'fixed']) },
         }, ['id', 'name', 'count', 'fixed', 'items']) },
         note: { type: 'string' },
       }, ['total', 'domains', 'note']),
@@ -1941,7 +1951,14 @@ export async function apply(ctx, config) {
         if (args.status) items = items.filter((x) => String(x.status || '').includes(args.status))
         if (q) items = items.filter((x) => ((x.text || '') + ' ' + (x.original || '') + ' ' + (x.title || '')).toLowerCase().includes(q))
         total += items.length
-        domains.push({ id: d.id, name: d.name, count: items.length, fixed: items.filter((x) => x.fixed).length, items: items.slice(0, lim).map(reqCompact) })
+        domains.push({
+          id: d.id,
+          name: d.name,
+          count: items.length,
+          fixed: items.filter((x) => x.fixed).length,
+          // 带上详细 text（截断）：模型每次都要读全文口径，只看标题容易跑偏
+          items: items.slice(0, lim).map((x) => ({ ...reqCompact(x), text: String(x.text || '').slice(0, 200) })),
+        })
       }
       return {
         total,

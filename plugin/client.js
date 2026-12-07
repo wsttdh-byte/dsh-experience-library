@@ -163,9 +163,12 @@ window.__ModuleLoader__.load({
           style: {
             fontSize: 12.5, lineHeight: 1.7,
             paddingLeft: oldOnes.length ? 14 : 0,
-            color: (finished || cancelled) ? C.muted : C.text,
+            color: finished ? C.muted : C.text,
+            // 已取消 = 不做了，直接划掉；已完成只是变灰
+            textDecoration: cancelled ? 'line-through' : 'none',
+            opacity: cancelled ? 0.7 : 1,
           },
-        }, '→ ' + cur + (it.fixed ? ' 📌' : '') + (cancelled ? '（已取消）' : '')),
+        }, '→ ' + cur + (it.fixed ? ' 📌' : '')),
       ])
     }
 
@@ -217,10 +220,53 @@ window.__ModuleLoader__.load({
       ])
     }
 
+    /**
+     * 使用记录刷新策略：不按固定秒数刷界面。
+     * 每 2.5 秒只探一次"文件有没有变"（几字节的 brief），
+     * 变了先挂起，等这一轮回复结束（idle）再拉一次完整记录。
+     */
+    function useUsage(sid, idle) {
+      const [data, setData] = React.useState(null)
+      const lastKey = React.useRef('')
+      const pending = React.useRef(false)
+      const idleRef = React.useRef(true)
+      idleRef.current = idle
+      React.useEffect(() => {
+        let alive = true
+        const q = sid ? '?session=' + encodeURIComponent(sid) : ''
+        const full = () => {
+          fetch(BASE + '/usage' + q, { cache: 'no-store' })
+            .then((r) => r.json())
+            .then((d) => { if (alive) setData(d) })
+            .catch(() => {})
+        }
+        const probe = () => {
+          fetch(BASE + '/usage?brief=1', { cache: 'no-store' })
+            .then((r) => r.json())
+            .then((b) => {
+              if (!alive || !b) return
+              const key = String(b.size) + ':' + Math.round(b.mtime || 0)
+              if (!lastKey.current) { lastKey.current = key; full(); return }
+              if (key !== lastKey.current) { lastKey.current = key; pending.current = true }
+              if (pending.current && idleRef.current) { pending.current = false; full() }
+            })
+            .catch(() => {})
+        }
+        full()
+        probe()
+        const t = setInterval(probe, 2500)
+        return () => { alive = false; clearInterval(t) }
+      }, [sid])
+      return data
+    }
+
     function Body(props) {
       const sid = (props && props.sessionId) ? String(props.sessionId) : ''
       const q = sid ? '?session=' + encodeURIComponent(sid) : ''
-      const usage = useJson(BASE + '/usage' + q, 4000)
+      // 回合是否在跑：宿主给了 useSessionStatus 就用它，形状不认识时按空闲处理
+      const st = (props && typeof props.useSessionStatus === 'function') ? props.useSessionStatus() : null
+      const idle = !(st && (st.status === 'running' || st.status === 'busy' || st.busy === true || st.running === true))
+      const usage = useUsage(sid, idle)
       const reqs = useJson(BASE + '/requirements' + q, 10000)
       const reqsAll = useJson(BASE + '/requirements', 30000)
       return h('div', { style: S.wrap }, [
