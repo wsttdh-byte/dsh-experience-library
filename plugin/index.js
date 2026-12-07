@@ -1420,8 +1420,25 @@ function startUsageServer(root) {
       res.end(JSON.stringify({ error: String(e) }))
     }
   })
-  server.on('error', () => { /* port busy or sandboxed: widget degrades silently */ })
-  try { server.listen(47821, '127.0.0.1') } catch { /* ignore */ }
+  // 插件升级时，旧实例的 HTTP 服务可能还占着 47821；不接管的话端口一直是旧代码在应答
+  // （表现：装了新版本，面板数据/版本号还是旧的）。用进程级句柄先关掉上一个。
+  const HANDLE = Symbol.for('dsh.experience-library.usage-server')
+  const prev = globalThis[HANDLE]
+  if (prev && prev !== server) { try { prev.close() } catch { /* ignore */ } }
+  globalThis[HANDLE] = server
+
+  let bound = false
+  const tryListen = (retry) => {
+    server.once('error', (err) => {
+      if (retry && err && err.code === 'EADDRINUSE') {
+        setTimeout(() => { try { prev && prev.close() } catch { /* ignore */ } ; tryListen(false) }, 400)
+        return
+      }
+      /* 端口被别的程序占用：面板降级，不影响主流程 */
+    })
+    try { server.listen(47821, '127.0.0.1', () => { bound = true }) } catch { /* ignore */ }
+  }
+  tryListen(true)
   return server
 }
 

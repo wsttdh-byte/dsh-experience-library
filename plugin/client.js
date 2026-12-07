@@ -127,8 +127,8 @@ window.__ModuleLoader__.load({
           h(Metric, { key: 'g', label: '缺口', value: lib.gaps || 0, tone: (lib.gaps || 0) > 0 ? C.warn : C.text }),
         ]),
         h(Trend, { key: 'tr', days: (u && u.days) || [] }),
-        h('div', { key: 'f', style: { ...S.muted, marginTop: 6, lineHeight: 1.6 } },
-          `${emb.label || '检索模式未知'}｜上次同步 ${ago(u && u.sync && u.sync.lastPullAt)}`),
+        h('div', { key: 'f1', style: { ...S.muted, marginTop: 6, lineHeight: 1.6 } }, emb.label || '检索模式未知'),
+        h('div', { key: 'f2', style: { ...S.muted, marginTop: 2, lineHeight: 1.6 } }, `上次同步 ${ago(u && u.sync && u.sync.lastPullAt)}`),
       ])
     }
 
