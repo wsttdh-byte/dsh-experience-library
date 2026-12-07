@@ -46,9 +46,12 @@ let selfCache = null
 
 /** 读自身 package.json：版本号 + 安装目录（用于定位 profile）。 */
 async function selfInfo() {
-  if (selfCache) return selfCache
+  // pkgDir 不变，version 会随升级变化：给版本一个短 TTL，
+  // 否则装完新版后面板/更新检查永远读到旧版本号。
+  const now = Date.now()
+  if (selfCache && now - (selfCache.at || 0) < 30000) return selfCache
   let version = '0.0.0'
-  let pkgDir = ''
+  let pkgDir = selfCache ? selfCache.pkgDir : ''
   try {
     const u = new URL('./package.json', import.meta.url)
     if (u.protocol === 'file:') {
@@ -57,7 +60,7 @@ async function selfInfo() {
       version = JSON.parse(await readFile(p, 'utf8')).version || version
     }
   } catch { /* 读不到就按 0.0.0 处理，不阻塞加载 */ }
-  selfCache = { version, pkgDir }
+  selfCache = { version, pkgDir, at: now }
   return selfCache
 }
 
