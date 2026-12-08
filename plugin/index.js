@@ -273,7 +273,7 @@ function yamlList(lines, key, items) {
 function entryFrontmatter(args, version) {
   const L = ['---']
   L.push(`id: ${JSON.stringify(args.id)}`)
-  L.push(`type: ${args.type === 'recipe' ? 'recipe' : 'atom'}`)
+  L.push(`type: ${args.type === 'recipe' ? 'recipe' : (args.type === 'rule' ? 'rule' : 'atom')}`)
   if (args.type !== 'recipe' && args.segment) L.push(`segment: ${JSON.stringify(args.segment)}`)
   L.push(`title: ${JSON.stringify(args.title)}`)
   L.push(`category: ${JSON.stringify(args.category)}`)
@@ -289,6 +289,13 @@ function entryFrontmatter(args, version) {
   for (const [k, v] of Object.entries(args.conditions || {})) L.push(`  ${k}: ${JSON.stringify(String(v))}`)
   if (args.type === 'recipe' && Array.isArray(args.steps) && args.steps.length) yamlList(L, 'steps', args.steps)
   if (Array.isArray(args.related) && args.related.length) yamlList(L, 'related', args.related)
+  if (args.type === 'rule') {
+    if (args.severity) L.push(`severity: ${JSON.stringify(args.severity)}`)
+    if (args.phase) L.push(`phase: ${JSON.stringify(args.phase)}`)
+    if (args.stack) L.push(`stack: ${JSON.stringify(args.stack)}`)
+    if (args.appliesTo) L.push(`appliesTo: ${JSON.stringify(args.appliesTo)}`)
+    if (args.assertion) L.push(`assertion: ${JSON.stringify(args.assertion)}`)
+  }
   L.push('deprecated: false')
   L.push('---')
   return L.join('\n')
@@ -1583,7 +1590,10 @@ export async function apply(ctx, config) {
           const idx = await loadIndex(root)
           const byId = new Map((idx.entries || []).map((e) => [e.id, e]))
           const cache = await readJson(path.join(root, 'cloud-cache.json'), {})
-          matches = matches.map((m) => {
+          matches = matches.filter((m) => {
+            const e = byId.get(m.id) || cache[m.id] || null
+            return !(e && e.type === 'rule') // 铁律不进普通检索，避免污染
+          }).map((m) => {
             const e = byId.get(m.id) || cache[m.id] || null
             if (!e) return m
             const out = { ...m }
@@ -1603,6 +1613,64 @@ export async function apply(ctx, config) {
       }
     },
     presentCall: (args) => ({ card: 'generic', title: 'Search experience', kind: 'search', rawInput: args.query }),
+  })
+
+  ctx.tools.register({
+    name: 'experience_preflight',
+    description:
+      'Before writing code, ask for the guardrails of this task. Returns the matched rules (default top 5, pinned first), ' +
+      'how many more exist, and the assertion command. Call it BEFORE coding; pass detail=true to expand up to 20.',
+    parameters: OBJECT({
+      task: { type: 'string', description: 'What you are about to build, e.g. "DSH 侧边栏面板"' },
+      stack: { type: 'string', description: 'Optional tech marker, e.g. dsh-client, powershell' },
+      file: { type: 'string', description: 'Optional file about to be edited, e.g. client.js' },
+      phase: { type: 'string', enum: ['design', 'code', 'release'] },
+      detail: { type: 'boolean', description: 'Expand up to 20 rules instead of 5' },
+    }, ['task']),
+    output: {
+      schema: OBJECT({
+        matched: { type: 'array', items: OBJECT({ id: { type: 'string' }, title: { type: 'string' }, severity: { type: 'string' }, phase: { type: 'string' }, assertion: { type: 'object', additionalProperties: true } }, ['id', 'title', 'severity']) },
+        moreCount: { type: 'integer' },
+        assertCommand: { type: 'string' },
+        note: { type: 'string' },
+      }, ['matched', 'moreCount', 'assertCommand', 'note']),
+      render: (_a, v) => text(`预检：${v.matched.length} 条` + (v.moreCount ? `（另有 ${v.moreCount} 条，detail=true 展开）` : '') + `｜断言：${v.assertCommand}`),
+    },
+    async execute(args) {
+      invalidateIndex() // 外部补写的规则字段/同步下来的新规则也要能看到
+      const index = await loadIndex(root)
+      const rules = (index.entries || []).filter((e) => e.type === 'rule' && !e.deprecated)
+      const hay = [args.task, args.stack, args.file, args.phase].filter(Boolean).join(' ').toLowerCase()
+      const score = (r) => {
+        let s = 0
+        const hit = (v, w) => { if (v && hay.includes(String(v).toLowerCase())) s += w }
+        hit(r.stack, 4)
+        hit(r.phase, 2)
+        if (r.appliesTo && args.file && String(args.file).includes(r.appliesTo)) s += 6
+        for (const t of (r.triggers || [])) hit(t, 3)
+        hit(r.category, 2)
+        if (r.severity === 'pinned') s += 1
+        return s
+      }
+      const scored = rules.map((r) => ({ r, s: score(r) })).filter((x) => x.s > 0).sort((a, b) => b.s - a.s)
+      const limit = args.detail ? 20 : 5
+      const picked = scored.slice(0, limit).map((x) => x.r)
+      const moreCount = Math.max(0, scored.length - picked.length)
+      const stack0 = picked.map((r) => r.stack).filter(Boolean)[0] || 'general'
+      const self = await selfInfo()
+      const assertCmd = self && self.pkgDir
+        ? `node "${path.join(self.pkgDir, 'tools', 'assert.mjs')}" --task ${stack0} --rules "${path.join(root, 'index.json')}" --dir .`
+        : `node tools/assert.mjs --task ${stack0}`
+      return {
+        matched: picked.map((r) => ({ id: r.id, title: r.title, severity: r.severity || 'normal', phase: r.phase || '', assertion: r.assertion || {} })),
+        moreCount,
+        assertCommand: assertCmd,
+        note: picked.length
+          ? '逐条对照后再动手；写完跑断言。环境/机型/版本不符时不要硬套。'
+          : '没有匹配的铁律：按通用流程写，踩到新坑后沉淀成 rule。',
+      }
+    },
+    presentCall: (a) => ({ card: 'generic', title: 'Preflight', kind: 'list', rawInput: a.task }),
   })
 
   ctx.tools.register({
@@ -1672,7 +1740,7 @@ export async function apply(ctx, config) {
       'Use when a local operation produced a reusable result. If the id exists, pass version to publish a new version.',
     parameters: OBJECT({
       id: { type: 'string', description: 'Global unique id, lower-case with dashes.' },
-      type: { type: 'string', enum: ['atom', 'recipe', 'insight'], description: 'atom = single reusable step; recipe = ordered composition of steps; insight = verified conclusion/improvement.' },
+      type: { type: 'string', enum: ['atom', 'recipe', 'insight', 'rule'], description: 'atom = single reusable step; recipe = ordered composition of steps; insight = verified conclusion/improvement; rule = pre-write guardrail (checklist item with an optional machine assertion).' },
       title: { type: 'string' },
       category: { type: 'string', description: 'Path like flash/xiaomi/k50g; top segment must exist in index categories.' },
       description: { type: 'string', description: 'One paragraph used for retrieval.' },
@@ -1687,6 +1755,11 @@ export async function apply(ctx, config) {
       related: { type: 'array', items: { type: 'string' }, description: 'Same recipe in another environment/model (variant). Keeps versions linked so search can point at the right one.' },
       body: { type: 'string', description: 'Markdown body (problem, solution, verification).' },
       version: { type: 'integer', description: 'New version when updating an existing id.' },
+      severity: { type: 'string', enum: ['pinned', 'normal'], description: 'rule only: pinned = always shown first (keep <=5 per scope), normal = expanded on demand.' },
+      phase: { type: 'string', enum: ['design', 'code', 'release'], description: 'rule only: which stage this guardrail applies to.' },
+      stack: { type: 'string', description: 'rule only: technology marker, e.g. dsh-client, powershell, git.' },
+      appliesTo: { type: 'string', description: 'rule only: file glob this rule guards, e.g. client.js.' },
+      assertion: { type: 'object', additionalProperties: true, description: 'rule only: machine check, e.g. {"kind":"absent","pattern":"props\\.useX"}.' },
     }, ['id', 'type', 'title', 'category', 'description', 'triggers']),
     output: {
       schema: OBJECT({ ok: { type: 'boolean' }, id: { type: 'string' }, file: { type: 'string' }, message: { type: 'string' } }, ['ok', 'id', 'file', 'message']),
@@ -1721,6 +1794,13 @@ export async function apply(ctx, config) {
           category: args.category,
           title: args.title,
           file: relFile,
+          ...(args.type === 'rule' ? {
+            severity: args.severity || existing.severity || 'normal',
+            phase: args.phase || existing.phase || 'code',
+            stack: args.stack || existing.stack || '',
+            appliesTo: args.appliesTo || existing.appliesTo || '',
+            assertion: args.assertion || existing.assertion || null,
+          } : {}),
         })
       } else {
         index.entries = index.entries || []
@@ -1741,6 +1821,11 @@ export async function apply(ctx, config) {
           related: args.related || [],
           tags: args.tags || [],
           steps: args.type === 'recipe' ? (args.steps || []) : undefined,
+          severity: args.type === 'rule' ? (args.severity || 'normal') : undefined,
+          phase: args.type === 'rule' ? (args.phase || 'code') : undefined,
+          stack: args.type === 'rule' ? (args.stack || '') : undefined,
+          appliesTo: args.type === 'rule' ? (args.appliesTo || '') : undefined,
+          assertion: args.type === 'rule' ? (args.assertion || null) : undefined,
         })
       }
       index.schema = 3

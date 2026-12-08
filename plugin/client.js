@@ -260,13 +260,31 @@ window.__ModuleLoader__.load({
       return data
     }
 
+    // 任何渲染异常都在面板内显示原因，而不是让整个右侧栏空白
+    class PanelBoundary extends React.Component {
+      constructor(props) {
+        super(props)
+        this.state = { err: '' }
+      }
+      static getDerivedStateFromError(e) {
+        return { err: String((e && e.message) || e || '未知错误') }
+      }
+      render() {
+        if (this.state.err) {
+          return h('div', { style: { padding: 12, fontSize: 12, color: '#dc2626', lineHeight: 1.7 } }, [
+            h('div', { key: 't', style: { fontWeight: 600, marginBottom: 6 } }, '经验库面板渲染出错'),
+            h('div', { key: 'm', style: { fontFamily: 'ui-monospace, Consolas, monospace', wordBreak: 'break-word' } }, this.state.err),
+          ])
+        }
+        return this.props.children
+      }
+    }
+
     function Body(props) {
       const sid = (props && props.sessionId) ? String(props.sessionId) : ''
       const q = sid ? '?session=' + encodeURIComponent(sid) : ''
-      // 回合是否在跑：宿主给了 useSessionStatus 就用它，形状不认识时按空闲处理
-      const st = (props && typeof props.useSessionStatus === 'function') ? props.useSessionStatus() : null
-      const idle = !(st && (st.status === 'running' || st.status === 'busy' || st.busy === true || st.running === true))
-      const usage = useUsage(sid, idle)
+      // 只依赖"文件有没有变"来决定刷新，不调用不认识的宿主 hook（形状不对会让整块渲染失败）
+      const usage = useUsage(sid, true)
       const reqs = useJson(BASE + '/requirements' + q, 10000)
       const reqsAll = useJson(BASE + '/requirements', 30000)
       return h('div', { style: S.wrap }, [
@@ -275,6 +293,10 @@ window.__ModuleLoader__.load({
         h(UsageCard, { key: 'u', data: usage }),
         !sid ? h('div', { key: 'nosid', style: S.muted }, '（未取到会话 id，当前显示全部范围）') : null,
       ])
+    }
+
+    function Panel(props) {
+      return h(PanelBoundary, null, h(Body, props))
     }
 
     function OpenButton(props) {
@@ -318,7 +340,7 @@ window.__ModuleLoader__.load({
         ctx.effect(() => ctx.slots.inject('sidebar.right.pane.tab', () => ctx.slots.register({
           name: 'sidebar.right.pane.tab',
           key: ID,
-        }, Body)), 'experience-library: right-sidebar body')
+        }, Panel)), 'experience-library: right-sidebar body')
 
         ctx.effect(() => ctx.slots.inject('conversation.input.left', () => ctx.slots.register({
           name: 'conversation.input.left',

@@ -90,6 +90,13 @@ description: 经验库的沉淀与检索规则（词法契约 v2，沉淀端与�
 经验值 +1（<新条目类型/标题>）
 ```
 
+## 二·五、写代码前：先跑预检（铁律）
+
+- 动手写代码前调用 `experience_preflight(task, stack, file, phase)`；它返回命中的铁律（默认 5 条）+ 还差多少条 + 断言命令。
+- 逐条对照后再写；写完执行返回的 `assertCommand`，有 ✗ 就改到全 ✓。
+- 环境/机型/版本不符时不要硬套铁律，先确认差异。
+- 踩到新坑、且这个坑会重复踩 → 用 `type: rule` 沉淀（带 `severity/phase/stack/appliesTo/assertion`）。
+
 ## 三、沉淀规则（写端）：有进展就沉淀
 
 | 时机 | 沉淀为 |
