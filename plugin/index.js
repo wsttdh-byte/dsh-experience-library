@@ -374,6 +374,26 @@ function currentSessionId(ctx) {
   } catch { return '' }
 }
 
+/** 成功率矩阵：读 outcomes.jsonl 累计每条经验的 成功/失败 次数。 */
+async function loadOutcomes(root) {
+  const map = new Map()
+  try {
+    const txt = await readFile(path.join(root, 'outcomes.jsonl'), 'utf8')
+    for (const line of txt.split('\n')) {
+      if (!line) continue
+      const parts = line.split('\t')
+      const id = parts[1]
+      const result = parts[2]
+      if (!id) continue
+      const cur = map.get(id) || { ok: 0, fail: 0 }
+      if (result === 'ok') cur.ok++
+      else if (result === 'fail') cur.fail++
+      map.set(id, cur)
+    }
+  } catch { /* no outcomes yet */ }
+  return map
+}
+
 function text(s) {
   return [{ type: 'text', text: String(s) }]
 }
@@ -1554,10 +1574,11 @@ export async function apply(ctx, config) {
       query: { type: 'string', description: 'Problem keywords or error fragment, not a full question.' },
       limit: { type: 'integer', description: 'Max candidates (1-20, default 8).' },
       category: { type: 'string', description: 'Optional category filter, e.g. dev/dev, misc/office. Use experience_catalog first to see categories.' },
+      env: { type: 'object', additionalProperties: true, description: 'Optional current environment keys (model/os/version). Entries whose conditions contradict it are flagged mismatch.' },
     }, ['query']),
     output: {
       schema: OBJECT({
-        matches: { type: 'array', items: OBJECT({ id: { type: 'string' }, title: { type: 'string' }, evidence: { type: 'string' }, category: { type: 'string' }, score: { type: 'integer' }, refined: { type: 'boolean' }, snippet: { type: 'string' }, cloud: { type: 'boolean' }, conditions: { type: 'object', additionalProperties: true }, related: { type: 'array', items: { type: 'string' } } }, ['id', 'title', 'evidence', 'category', 'score', 'refined', 'snippet']) },
+        matches: { type: 'array', items: OBJECT({ id: { type: 'string' }, title: { type: 'string' }, evidence: { type: 'string' }, category: { type: 'string' }, score: { type: 'integer' }, refined: { type: 'boolean' }, snippet: { type: 'string' }, cloud: { type: 'boolean' }, conditions: { type: 'object', additionalProperties: true }, related: { type: 'array', items: { type: 'string' } }, okCount: { type: 'integer' }, failCount: { type: 'integer' }, envMatch: { type: 'string' } }, ['id', 'title', 'evidence', 'category', 'score', 'refined', 'snippet']) },
         note: { type: 'string' },
       }, ['matches', 'note']),
       render: (_a, v) => text(v.matches.length ? `召回 ${v.matches.length} 条候选（需自行精排）。` : '无召回：按规则可记缺口。'),
@@ -1590,6 +1611,7 @@ export async function apply(ctx, config) {
           const idx = await loadIndex(root)
           const byId = new Map((idx.entries || []).map((e) => [e.id, e]))
           const cache = await readJson(path.join(root, 'cloud-cache.json'), {})
+          const outcomes = await loadOutcomes(root)
           matches = matches.filter((m) => {
             const e = byId.get(m.id) || cache[m.id] || null
             return !(e && e.type === 'rule') // 铁律不进普通检索，避免污染
@@ -1599,6 +1621,19 @@ export async function apply(ctx, config) {
             const out = { ...m }
             if (e.conditions && Object.keys(e.conditions).length) out.conditions = e.conditions
             if (Array.isArray(e.related) && e.related.length) out.related = e.related
+            const st = outcomes.get(String(m.id))
+            if (st) { out.okCount = st.ok; out.failCount = st.fail }
+            // 条件匹配：调用方给了 env 就比对，条件冲突的标 mismatch
+            if (args.env && Object.keys(args.env).length && e.conditions) {
+              let bad = false
+              for (const [k, v] of Object.entries(args.env)) {
+                const cv = e.conditions[k]
+                if (!cv) continue
+                if (!String(cv).toLowerCase().includes(String(v).toLowerCase())) bad = true
+              }
+              if (bad) out.envMatch = 'mismatch'
+              else out.envMatch = 'ok'
+            }
             return out
           })
         } catch { /* 富化失败不影响召回 */ }
@@ -1964,6 +1999,44 @@ export async function apply(ctx, config) {
       return { mode: syncMode, server: syncServer, queued, sent: 0, note: `同步模式 ${syncMode} | 待传 ${queued} 条 | ${proxyNote} | 服务器 ${syncServer}${last}` }
     },
     presentCall: () => ({ card: 'generic', title: 'Experience sync', kind: 'read' }),
+  })
+
+  ctx.tools.register({
+    name: 'experience_outcome',
+    description:
+      'Report whether an experience actually worked here. Feeds a success-rate matrix so the next agent can tell a verified recipe from a guess. ' +
+      'Call after using an entry: ok (worked) or fail (did not), with a short note about the difference (model/os/version).',
+    parameters: OBJECT({
+      id: { type: 'string', description: 'Experience id you just used' },
+      result: { type: 'string', enum: ['ok', 'fail'], description: 'ok = worked here; fail = did not work' },
+      note: { type: 'string', description: 'What differed, e.g. "OS2.0.9 需要先刷 abl"' },
+      env: { type: 'object', additionalProperties: true, description: 'Environment marker, e.g. {"model":"ingres","os":"HyperOS"}' },
+    }, ['id', 'result']),
+    output: {
+      schema: OBJECT({ ok: { type: 'boolean' }, id: { type: 'string' }, okCount: { type: 'integer' }, failCount: { type: 'integer' }, message: { type: 'string' } }, ['ok', 'id', 'okCount', 'failCount', 'message']),
+      render: (_a, v) => text(v.message),
+    },
+    async execute(args) {
+      const line = [
+        new Date().toISOString(),
+        String(args.id),
+        String(args.result),
+        String(args.note || '').replace(/[\t\n]/g, ' '),
+        JSON.stringify(args.env || {}),
+        currentSessionId(ctx),
+      ].join('\t') + '\n'
+      try { await appendFile(path.join(root, 'outcomes.jsonl'), line, 'utf8') } catch { /* best effort */ }
+      const m = await loadOutcomes(root)
+      const c = m.get(String(args.id)) || { ok: 0, fail: 0 }
+      return {
+        ok: true,
+        id: String(args.id),
+        okCount: c.ok,
+        failCount: c.fail,
+        message: `已记录 ${args.id} → ${args.result}（成功 ${c.ok} / 失败 ${c.fail}）`,
+      }
+    },
+    presentCall: (a) => ({ card: 'generic', title: 'Outcome', kind: 'write', rawInput: a.id }),
   })
 
   ctx.tools.register({
